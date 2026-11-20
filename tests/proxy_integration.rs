@@ -2342,3 +2342,90 @@ async fn advertised_model_list_routes_away_unsupported_account() {
     up_handle.abort();
     let _ = std::fs::remove_file(&tmp);
 }
+
+#[tokio::test]
+async fn model_unsupported_on_every_account_returns_404() {
+    let tmp = std::env::temp_dir().join(format!("agy_proxy_test_{}.json", uuid::Uuid::new_v4()));
+    let (upstream_url, log, up_handle) = start_mock_upstream(|call| async move {
+        if call.path_and_query.contains("fetchAvailableModels") {
+            Response::new(Body::from(
+                r#"{"models":{"gemini-3.8-flash-low":{"displayName":"f"},"gemini-4-carbon-disabled":{}}}"#,
+            ))
+        } else {
+            let mut resp = Response::new(Body::from(
+                r#"{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}"#,
+            ));
+            *resp.status_mut() = StatusCode::NOT_FOUND;
+            resp
+        }
+    })
+    .await;
+
+    let (proxy_url, store, server_handle) = start_proxy(
+        upstream_url,
+        vec![
+            make_account("a@example.com", "tok-a", "p"),
+            make_account("b@example.com", "tok-b", "p"),
+        ],
+        tmp.clone(),
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+    // Seed account a's advertised list: it provably lacks the requested model.
+    let resp = client
+        .post(format!("{proxy_url}/v1internal:fetchAvailableModels"))
+        .json(&json!({"project": "p"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // a is gated by its list, b hits the upstream 404 and is marked unsupported;
+    // with every account known-unsupported the proxy answers NOT_FOUND itself.
+    let resp = client
+        .post(format!("{proxy_url}/v1internal:generateContent"))
+        .json(&json!({
+            "project": "p",
+            "model": "gemini-4-carbon-high",
+            "request": {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["status"], "NOT_FOUND");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("gemini-4-carbon-high")
+    );
+
+    let calls = log.calls.lock().await;
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0].path_and_query.contains("fetchAvailableModels"));
+    assert!(calls[1].path_and_query.contains("generateContent"));
+    assert!(
+        calls[1]
+            .auth
+            .as_deref()
+            .unwrap_or_default()
+            .contains("tok-b")
+    );
+    drop(calls);
+
+    let s = store.read().await;
+    let b = s
+        .accounts()
+        .iter()
+        .find(|a| a.email == "b@example.com")
+        .unwrap();
+    assert!(b.unsupported_models.contains("gemini-4-carbon-high"));
+    drop(s);
+
+    server_handle.abort();
+    up_handle.abort();
+    let _ = std::fs::remove_file(&tmp);
+}
