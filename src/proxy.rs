@@ -1010,6 +1010,8 @@ async fn execute_passthrough_loop(
                 Err(fail) => {
                     return Ok(PassthroughOutcome::Respond(build_exhausted_response(
                         fail.all_quota_only,
+                        fail.all_unsupported,
+                        routing_model.as_deref(),
                         &fail.summary,
                     )));
                 }
@@ -1973,11 +1975,24 @@ fn build_stream_response(status: StatusCode, headers: HeaderMap, body: Body) -> 
     resp
 }
 
-fn build_exhausted_response(all_quota_only: bool, summary: &str) -> Response {
-    let (status, grpc_status) = if all_quota_only {
+fn build_exhausted_response(
+    all_quota_only: bool,
+    all_unsupported: bool,
+    model: Option<&str>,
+    summary: &str,
+) -> Response {
+    let (status, grpc_status) = if all_unsupported {
+        (StatusCode::NOT_FOUND, "NOT_FOUND")
+    } else if all_quota_only {
         (StatusCode::TOO_MANY_REQUESTS, "RESOURCE_EXHAUSTED")
     } else {
         (StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE")
+    };
+    let summary = match (all_unsupported, model) {
+        (true, Some(m)) => {
+            format!("model \"{m}\" is not served by any configured account ({summary})")
+        }
+        _ => summary.to_owned(),
     };
     let body = json!({
         "error": {

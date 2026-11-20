@@ -797,6 +797,10 @@ impl AccountSnapshot {
 #[derive(Debug, Clone)]
 pub struct SelectionFailure {
     pub all_quota_only: bool,
+    /// True when every account is known not to serve the requested model (captured
+    /// `fetchAvailableModels` list excludes it or it is 404-marked) — the honest answer
+    /// is upstream-style NOT_FOUND, not quota exhaustion.
+    pub all_unsupported: bool,
     pub summary: String,
 }
 
@@ -1025,6 +1029,7 @@ impl AccountStore {
         if self.accounts.is_empty() {
             return Err(SelectionFailure {
                 all_quota_only: false,
+                all_unsupported: false,
                 summary: "no Google accounts logged in; run `agy-proxy login` first".to_owned(),
             });
         }
@@ -1049,6 +1054,8 @@ impl AccountStore {
 
         Err(SelectionFailure {
             all_quota_only: !any_disabled,
+            all_unsupported: model
+                .is_some_and(|m| self.accounts.iter().all(|a| !a.supports_model(m))),
             summary: details.join("; "),
         })
     }
@@ -1679,6 +1686,27 @@ mod tests {
                 .collect(),
         );
         assert!(store.is_account_eligible("pro@example.com", Some("gemini-4-neon-high"), 1_200));
+
+        // A model absent from every captured list is a hard NOT_FOUND, not exhaustion.
+        let fail = store
+            .select_fill_first(Some("gemini-4-carbon-high"), &empty, 1_300)
+            .unwrap_err();
+        assert!(fail.all_unsupported);
+        // Accounts that support the model but are all cooled down stay exhaustion-shaped.
+        let mut store2 = AccountStore::new(
+            PathBuf::from("/tmp/unused2.json"),
+            vec![
+                dummy_account("x@example.com"),
+                dummy_account("y@example.com"),
+            ],
+        );
+        for email in ["x@example.com", "y@example.com"] {
+            store2.mark_global_cooldown(email, Duration::from_secs(600), "t".to_owned(), 1_300);
+        }
+        let fail2 = store2
+            .select_fill_first(Some("gemini-4-carbon-high"), &empty, 1_300)
+            .unwrap_err();
+        assert!(!fail2.all_unsupported);
     }
 
     #[test]
