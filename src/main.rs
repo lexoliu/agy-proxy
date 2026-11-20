@@ -1287,15 +1287,34 @@ async fn run_serve_with_graceful_shutdown(
     Ok(())
 }
 
+fn replacement_log_stdio() -> (Stdio, Stdio) {
+    let path = std::env::var_os("AGY_PROXY_LOG")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("TMPDIR")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+                .join("agy-proxy.log")
+        });
+    match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        Ok(f) => match f.try_clone() {
+            Ok(f2) => (Stdio::from(f), Stdio::from(f2)),
+            Err(_) => (Stdio::null(), Stdio::from(f)),
+        },
+        Err(_) => (Stdio::null(), Stdio::null()),
+    }
+}
+
 fn spawn_replacement_process() -> Result<(), ProxyError> {
     let exe = resolve_self_executable()?;
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let (stdout, stderr) = replacement_log_stdio();
     let mut cmd = std::process::Command::new(&exe);
     cmd.args(&args)
         .env(REBIND_WAIT_ENV, "5000")
         .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
+        .stdout(stdout)
+        .stderr(stderr);
     let child = cmd.spawn()?;
     tracing::info!(
         new_pid = child.id(),
