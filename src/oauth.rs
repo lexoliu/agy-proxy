@@ -116,6 +116,8 @@ pub async fn login_interactive(
         model_cooldowns: BTreeMap::new(),
         usage: UsageTotals::default(),
         quota_buckets: Vec::new(),
+        available_models: None,
+        unsupported_models: std::collections::BTreeSet::new(),
         five_hour_window_until: BTreeMap::new(),
     })
 }

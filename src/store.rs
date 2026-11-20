@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -236,6 +236,12 @@ pub struct AccountRecord {
     pub usage: UsageTotals,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quota_buckets: Vec<QuotaBucket>,
+    /// Model ids this account advertised via `fetchAvailableModels` (`None` = not yet observed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_models: Option<BTreeSet<String>>,
+    /// Model ids that returned upstream 404 NOT_FOUND on this account's tier.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub unsupported_models: BTreeSet<String>,
     /// Confirmed or locally observed end timestamps for active 5h quota windows, keyed by quota group.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub five_hour_window_until: BTreeMap<String, u64>,
@@ -249,7 +255,9 @@ fn default_project_id() -> String {
     DEFAULT_PROJECT_ID.to_owned()
 }
 
-/// Maps a model identifier to its upstream quota bucket group (`"gemini"` or `"3p"`).
+/// Maps a model identifier to its upstream quota bucket group (`"gemini"`, `"argon"`, or `"3p"`).
+/// Argon models draw from a separate weekly WTU pool on paid tiers; `orchestrator-g1-pro` is
+/// the Argon-tier orchestrator and draws from the same pool.
 pub fn model_quota_group(model: &str) -> &'static str {
     let lower = model.to_ascii_lowercase();
     if lower.contains("claude")
@@ -258,19 +266,27 @@ pub fn model_quota_group(model: &str) -> &'static str {
         || lower.contains("sonnet")
     {
         "3p"
+    } else if lower.contains("argon") || lower.contains("orchestrator-g1-pro") {
+        "argon"
     } else {
         "gemini"
     }
 }
 
-/// Maps a quota bucket identifier (e.g. `"gemini-5h"`, `"3p-weekly"`) to its quota group.
+/// Maps a quota bucket identifier (e.g. `"gemini-5h"`, `"gemini-argon-wtu-weekly"`, `"3p-weekly"`)
+/// to its quota group.
 pub fn bucket_quota_group(bucket_id: &str) -> &'static str {
     if bucket_id.starts_with("3p") {
         "3p"
+    } else if bucket_id.contains("argon") {
+        "argon"
     } else {
         "gemini"
     }
 }
+
+/// All upstream quota bucket groups tracked for per-group cooldowns.
+pub const QUOTA_GROUPS: &[&str] = &["gemini", "argon", "3p"];
 
 /// Formats a duration in seconds compactly (`6d22h`, `4h25m`, `12m30s`, `42s`).
 pub fn format_duration_compact(secs: u64) -> String {
@@ -356,12 +372,26 @@ impl AccountRecord {
         {
             return false;
         }
-        if let Some(m) = model
-            && self.cooldown_until_for(m, now).is_some()
-        {
-            return false;
+        if let Some(m) = model {
+            if !self.supports_model(m) {
+                return false;
+            }
+            if self.cooldown_until_for(m, now).is_some() {
+                return false;
+            }
         }
         true
+    }
+
+    /// Returns true if this account can serve `model`: not 404-marked and, once the upstream
+    /// `fetchAvailableModels` list has been observed, present in that advertised set.
+    pub fn supports_model(&self, model: &str) -> bool {
+        if self.unsupported_models.contains(model) {
+            return false;
+        }
+        self.available_models
+            .as_ref()
+            .is_none_or(|set| set.contains(model))
     }
 
     /// Clears expired cooldowns and temporary disables at `now` (permanent bans and verification holds remain).
@@ -395,6 +425,9 @@ impl AccountRecord {
         now: u64,
     ) -> FiveHourWindowState {
         if self.is_account_disabled_at(now) || self.pending_recovery_test {
+            return FiveHourWindowState::Ineligible;
+        }
+        if !self.supports_model(warmup_model) {
             return FiveHourWindowState::Ineligible;
         }
         if self
@@ -629,7 +662,7 @@ impl AccountRecord {
     pub fn cached_group_reset_at(&self, group: &str, now: u64) -> Option<u64> {
         self.quota_buckets
             .iter()
-            .filter(|b| b.bucket_id.starts_with(group))
+            .filter(|b| bucket_quota_group(&b.bucket_id) == group)
             .filter_map(|b| b.reset_at_unix.filter(|&ts| ts > now))
             .min()
     }
@@ -1001,7 +1034,17 @@ impl AccountStore {
             .accounts
             .iter()
             .enumerate()
-            .map(|(i, a)| format!("[{i}] {}: {}", a.email, a.status_summary_at(now)))
+            .map(|(i, a)| {
+                let unsupported = model
+                    .filter(|m| !a.supports_model(m))
+                    .map(|m| format!(" (no {m})"))
+                    .unwrap_or_default();
+                format!(
+                    "[{i}] {}: {}{unsupported}",
+                    a.email,
+                    a.status_summary_at(now)
+                )
+            })
             .collect();
 
         Err(SelectionFailure {
@@ -1071,6 +1114,8 @@ impl AccountStore {
             }
             record.usage = slot.usage.clone();
             record.quota_buckets = slot.quota_buckets.clone();
+            record.available_models = slot.available_models.clone();
+            record.unsupported_models = slot.unsupported_models.clone();
             record.five_hour_window_until = slot.five_hour_window_until.clone();
             *slot = record;
             return idx;
@@ -1094,6 +1139,22 @@ impl AccountStore {
             return true;
         }
         false
+    }
+
+    /// Replaces the account's advertised model set with the latest `fetchAvailableModels` keys,
+    /// clearing any 404 marks for models the upstream now advertises again.
+    pub fn update_available_models(&mut self, email: &str, models: BTreeSet<String>) {
+        if let Some(acc) = self.find_mut(email) {
+            acc.unsupported_models.retain(|m| !models.contains(m));
+            acc.available_models = Some(models);
+        }
+    }
+
+    /// Permanently records `model` as unservable on this account's tier after an upstream 404.
+    pub fn mark_model_unsupported(&mut self, email: &str, model: &str) {
+        if let Some(acc) = self.find_mut(email) {
+            acc.unsupported_models.insert(model.to_owned());
+        }
     }
 
     pub fn record_usage(&mut self, email: &str, model: Option<&str>, delta: &UsageDelta, now: u64) {
@@ -1120,7 +1181,7 @@ impl AccountStore {
         let Some(acc) = self.find_mut(email) else {
             return;
         };
-        for group in ["gemini", "3p"] {
+        for &group in QUOTA_GROUPS {
             let mut saw_group = false;
             let mut has_exhausted = false;
             for b in buckets
@@ -1416,6 +1477,8 @@ mod tests {
             model_cooldowns: BTreeMap::new(),
             usage: UsageTotals::default(),
             quota_buckets: Vec::new(),
+            available_models: None,
+            unsupported_models: BTreeSet::new(),
             five_hour_window_until: BTreeMap::new(),
         }
     }
@@ -1498,6 +1561,124 @@ mod tests {
             store.select_fill_first(None, &empty, 2_100).unwrap().email,
             "a@example.com"
         );
+    }
+
+    #[test]
+    fn argon_exhaustion_cools_only_argon_group_not_gemini() {
+        let mut store = AccountStore::new(
+            PathBuf::from("/tmp/unused.json"),
+            vec![
+                dummy_account("a@example.com"),
+                dummy_account("b@example.com"),
+            ],
+        );
+        let empty = HashSet::new();
+
+        store.update_quota_buckets(
+            "a@example.com",
+            vec![
+                QuotaBucket {
+                    bucket_id: "gemini-weekly".to_owned(),
+                    group_name: "Gemini Models".to_owned(),
+                    remaining_fraction: 0.6,
+                    reset_at_unix: Some(9_000),
+                    updated_at_unix: 2_000,
+                },
+                QuotaBucket {
+                    bucket_id: "gemini-argon-wtu-weekly".to_owned(),
+                    group_name: "Gemini 4 Argon".to_owned(),
+                    remaining_fraction: 0.0,
+                    reset_at_unix: Some(8_000),
+                    updated_at_unix: 2_000,
+                },
+            ],
+            2_000,
+        );
+
+        // Argon models are cooled on `a`, regular gemini models are not.
+        assert_eq!(
+            store
+                .select_fill_first(Some("gemini-4-argon-high"), &empty, 2_500)
+                .unwrap()
+                .email,
+            "b@example.com"
+        );
+        assert_eq!(
+            store
+                .select_fill_first(Some("gemini-4-neon-high"), &empty, 2_500)
+                .unwrap()
+                .email,
+            "a@example.com"
+        );
+        // Argon cooldown expiry restores argon eligibility on `a`.
+        assert_eq!(
+            store
+                .select_fill_first(Some("gemini-4-argon-high"), &empty, 8_001)
+                .unwrap()
+                .email,
+            "a@example.com"
+        );
+    }
+
+    #[test]
+    fn available_models_and_404_marks_gate_selection() {
+        let mut store = AccountStore::new(
+            PathBuf::from("/tmp/unused.json"),
+            vec![
+                dummy_account("free@example.com"),
+                dummy_account("pro@example.com"),
+            ],
+        );
+        let empty = HashSet::new();
+
+        // No observed model list yet: permissive, lowest index wins.
+        assert_eq!(
+            store
+                .select_fill_first(Some("gemini-4-neon-high"), &empty, 1_000)
+                .unwrap()
+                .email,
+            "free@example.com"
+        );
+
+        // Observed free-tier list (gemini-4 only as *-disabled placeholders).
+        store.update_available_models(
+            "free@example.com",
+            [
+                "gemini-3.8-flash-low",
+                "gemini-4-argon-disabled",
+                "claude-sonnet-4-6",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+        );
+        assert_eq!(
+            store
+                .select_fill_first(Some("gemini-4-neon-high"), &empty, 1_100)
+                .unwrap()
+                .email,
+            "pro@example.com"
+        );
+        assert_eq!(
+            store
+                .select_fill_first(Some("gemini-3.8-flash-low"), &empty, 1_100)
+                .unwrap()
+                .email,
+            "free@example.com"
+        );
+
+        // A 404 mark on `pro` routes the request to the remaining supporter, and a
+        // refreshed advertised list re-admitting the model clears the mark.
+        store.mark_model_unsupported("pro@example.com", "gemini-4-neon-high");
+        assert!(!store.is_account_eligible("pro@example.com", Some("gemini-4-neon-high"), 1_200));
+        store.update_available_models(
+            "pro@example.com",
+            ["gemini-4-neon-high"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        );
+        assert!(store.is_account_eligible("pro@example.com", Some("gemini-4-neon-high"), 1_200));
     }
 
     #[test]
