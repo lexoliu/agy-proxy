@@ -35,6 +35,7 @@ pub struct RequestInspection {
     pub is_streaming_generation: bool,
     pub is_load_code_assist: bool,
     pub is_quota_summary: bool,
+    pub is_available_models: bool,
     pub is_usage_or_model_query: bool,
     pub context_profile: Option<ContextProfile>,
 }
@@ -101,6 +102,7 @@ pub fn inspect_request(
             is_streaming_generation,
             is_load_code_assist,
             is_quota_summary,
+            is_available_models,
             is_usage_or_model_query,
             context_profile: None,
         };
@@ -113,6 +115,7 @@ pub fn inspect_request(
             is_streaming_generation,
             is_load_code_assist,
             is_quota_summary,
+            is_available_models,
             is_usage_or_model_query,
             context_profile: None,
         };
@@ -137,9 +140,46 @@ pub fn inspect_request(
         is_streaming_generation,
         is_load_code_assist,
         is_quota_summary,
+        is_available_models,
         is_usage_or_model_query,
         context_profile,
     }
+}
+
+/// Extracts the advertised model id set from a `fetchAvailableModels` response body.
+/// Accepts both the observed `{"models": {"<id>": {...}}}` map and array forms under
+/// `models`/`availableModels` with `modelId`/`model`/`id`/`name` entry fields.
+pub fn extract_available_models(body: &[u8]) -> Option<std::collections::BTreeSet<String>> {
+    let val: Value = serde_json::from_slice(body).ok()?;
+    let mut out = std::collections::BTreeSet::new();
+    for key in ["models", "availableModels"] {
+        let Some(section) = val.get(key) else {
+            continue;
+        };
+        match section {
+            Value::Object(map) => {
+                for id in map.keys() {
+                    out.insert(normalize_model_id(id).to_owned());
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    let id = ["modelId", "model", "id", "name"]
+                        .iter()
+                        .find_map(|k| item.get(k).and_then(|v| v.as_str()));
+                    if let Some(id) = id {
+                        out.insert(normalize_model_id(id).to_owned());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn normalize_model_id(id: &str) -> &str {
+    id.strip_prefix("models/").unwrap_or(id)
 }
 
 fn extract_model_from_path(path_and_query: &str) -> Option<String> {
@@ -1082,6 +1122,23 @@ mod tests {
         );
         assert_eq!(dur3, Duration::from_secs(883));
         assert_eq!(scope3, QuotaScope::Group("gemini"));
+    }
+
+    #[test]
+    fn extracts_available_models_from_map_and_array_forms() {
+        let map_body = br#"{"models":{"gemini-3.8-flash-low":{"displayName":"x"},"gemini-4-argon-disabled":{}}}"#;
+        let set = extract_available_models(map_body).unwrap();
+        assert!(set.contains("gemini-3.8-flash-low"));
+        assert!(set.contains("gemini-4-argon-disabled"));
+        assert_eq!(set.len(), 2);
+
+        let arr_body = br#"{"availableModels":[{"modelId":"gemini-4-neon-high"},{"name":"models/claude-sonnet-4-6"}]}"#;
+        let set2 = extract_available_models(arr_body).unwrap();
+        assert!(set2.contains("gemini-4-neon-high"));
+        assert!(set2.contains("claude-sonnet-4-6"));
+
+        assert!(extract_available_models(br#"{"models":{}}"#).is_none());
+        assert!(extract_available_models(b"not json").is_none());
     }
 
     #[test]

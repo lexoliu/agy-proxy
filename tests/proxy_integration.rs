@@ -50,6 +50,8 @@ fn make_account(email: &str, token: &str, project_id: &str) -> AccountRecord {
         model_cooldowns: BTreeMap::new(),
         usage: UsageTotals::default(),
         quota_buckets: Vec::new(),
+        available_models: None,
+        unsupported_models: std::collections::BTreeSet::new(),
         five_hour_window_until: BTreeMap::new(),
     }
 }
@@ -2190,5 +2192,153 @@ else:
     server_handle.abort();
     up_handle.abort();
     let _ = std::fs::remove_file(&mock_agy);
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[tokio::test]
+async fn model_not_found_404_marks_unsupported_and_fails_over() {
+    let tmp = std::env::temp_dir().join(format!("agy_proxy_test_{}.json", uuid::Uuid::new_v4()));
+    let (upstream_url, log, up_handle) = start_mock_upstream(|call| async move {
+        let auth = call.auth.unwrap_or_default();
+        if auth.contains("tok-a") {
+            let mut resp = Response::new(Body::from(
+                r#"{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}"#,
+            ));
+            *resp.status_mut() = StatusCode::NOT_FOUND;
+            resp
+        } else {
+            Response::new(Body::from(
+                r#"{"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]}}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2}}}"#,
+            ))
+        }
+    })
+    .await;
+
+    let (proxy_url, store, server_handle) = start_proxy(
+        upstream_url,
+        vec![
+            make_account("a@example.com", "tok-a", "p"),
+            make_account("b@example.com", "tok-b", "p"),
+        ],
+        tmp.clone(),
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{proxy_url}/v1internal:generateContent"))
+        .json(&json!({
+            "project": "p",
+            "model": "gemini-4-argon-high",
+            "request": {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let calls = log.calls.lock().await;
+    assert_eq!(calls.len(), 2);
+    assert!(
+        calls[0]
+            .auth
+            .as_deref()
+            .unwrap_or_default()
+            .contains("tok-a")
+    );
+    assert!(
+        calls[1]
+            .auth
+            .as_deref()
+            .unwrap_or_default()
+            .contains("tok-b")
+    );
+    drop(calls);
+
+    let s = store.read().await;
+    let a = s
+        .accounts()
+        .iter()
+        .find(|a| a.email == "a@example.com")
+        .unwrap();
+    assert!(a.unsupported_models.contains("gemini-4-argon-high"));
+    drop(s);
+
+    server_handle.abort();
+    up_handle.abort();
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[tokio::test]
+async fn advertised_model_list_routes_away_unsupported_account() {
+    let tmp = std::env::temp_dir().join(format!("agy_proxy_test_{}.json", uuid::Uuid::new_v4()));
+    let (upstream_url, log, up_handle) = start_mock_upstream(|call| async move {
+        if call.path_and_query.contains("fetchAvailableModels") {
+            Response::new(Body::from(
+                r#"{"models":{"gemini-3.8-flash-low":{"displayName":"f"},"gemini-4-argon-disabled":{}}}"#,
+            ))
+        } else {
+            Response::new(Body::from(
+                r#"{"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]}}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2}}}"#,
+            ))
+        }
+    })
+    .await;
+
+    let (proxy_url, _store, server_handle) = start_proxy(
+        upstream_url,
+        vec![
+            make_account("a@example.com", "tok-a", "p"),
+            make_account("b@example.com", "tok-b", "p"),
+        ],
+        tmp.clone(),
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+    // Seed account a's advertised list (fill-first picks the first eligible account).
+    let resp = client
+        .post(format!("{proxy_url}/v1internal:fetchAvailableModels"))
+        .json(&json!({"project": "p"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // a's list lacks gemini-4-neon-high, so the generation request must go to b directly.
+    let resp = client
+        .post(format!("{proxy_url}/v1internal:generateContent"))
+        .json(&json!({
+            "project": "p",
+            "model": "gemini-4-neon-high",
+            "request": {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let calls = log.calls.lock().await;
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0].path_and_query.contains("fetchAvailableModels"));
+    assert!(
+        calls[0]
+            .auth
+            .as_deref()
+            .unwrap_or_default()
+            .contains("tok-a")
+    );
+    assert!(calls[1].path_and_query.contains("generateContent"));
+    assert!(
+        calls[1]
+            .auth
+            .as_deref()
+            .unwrap_or_default()
+            .contains("tok-b")
+    );
+    drop(calls);
+
+    server_handle.abort();
+    up_handle.abort();
     let _ = std::fs::remove_file(&tmp);
 }

@@ -16,10 +16,10 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::config::RuntimeConfig;
 use crate::detector::{
-    QuotaScope, SseEventScanner, evaluate_chunk_json, extract_candidate_text,
-    extract_first_https_url, extract_quota_buckets_from_summary, extract_usage_delta,
-    inspect_request, is_account_disabled_http_error, is_account_verification_http_error,
-    is_quota_http_error, parse_quota_cooldown,
+    QuotaScope, SseEventScanner, evaluate_chunk_json, extract_available_models,
+    extract_candidate_text, extract_first_https_url, extract_quota_buckets_from_summary,
+    extract_usage_delta, inspect_request, is_account_disabled_http_error,
+    is_account_verification_http_error, is_quota_http_error, parse_quota_cooldown,
 };
 use crate::error::ProxyError;
 use crate::oauth::refresh_access_token;
@@ -37,7 +37,7 @@ fn quota_refresh_concurrency() -> usize {
         .max(4)
 }
 
-const DEFAULT_PROBE_MODEL: &str = "gemini-4-carbon-medium";
+const DEFAULT_PROBE_MODEL: &str = "gemini-3.8-flash-medium";
 const DEEP_PROBE_CONTEXT_BYTES: usize = 560_000;
 const DEEP_PROBE_MIN_PROMPT_TOKENS: u64 = 135_000;
 const WORLD_KNOWLEDGE_SCHEMA: &str = r#"{"type":"object","properties":{"known":{"type":"boolean"},"reactive_crate":{"type":"string"},"author_github":{"type":"string"},"tail_marker":{"type":"string"},"summary":{"type":"string"}},"required":["known","reactive_crate","author_github","tail_marker","summary"],"additionalProperties":false}"#;
@@ -1235,6 +1235,11 @@ async fn handle_pinned_passthrough(
             s.update_quota_buckets(&state.email, buckets, now);
             s.clear_verification_required(&state.email);
             state.telemetry.lock().await.quota_captured = true;
+        }
+    } else if insp.is_available_models {
+        if let Some(models) = extract_available_models(&body_bytes) {
+            let mut s = state.store.write().await;
+            s.update_available_models(&state.email, models);
         }
     } else if path_and_query.contains("alt=sse") && is_target_model {
         let mut scanner = SseEventScanner::new();

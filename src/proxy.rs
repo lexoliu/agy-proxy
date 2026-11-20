@@ -18,9 +18,10 @@ use tokio::sync::{Mutex, RwLock, watch};
 use crate::config::RuntimeConfig;
 use crate::detector::{
     ContextProfile, ContextWatermarkCache, QuotaScope, RequestInspection, SseEventScanner,
-    StreamVerdict, evaluate_chunk_json, extract_candidate_text, extract_quota_buckets_from_summary,
-    extract_usage_delta, finalize_eof_verdict, inspect_request, is_account_disabled_http_error,
-    is_account_verification_http_error, is_quota_http_error, parse_quota_cooldown,
+    StreamVerdict, evaluate_chunk_json, extract_available_models, extract_candidate_text,
+    extract_quota_buckets_from_summary, extract_usage_delta, finalize_eof_verdict, inspect_request,
+    is_account_disabled_http_error, is_account_verification_http_error, is_quota_http_error,
+    parse_quota_cooldown,
 };
 use crate::error::ProxyError;
 use crate::oauth::refresh_access_token;
@@ -1335,6 +1336,14 @@ async fn execute_passthrough_loop(
                 }
             }
 
+            if ctx.inspection.is_available_models
+                && let Some(models) = extract_available_models(&resp_bytes)
+            {
+                let mut store = ctx.state.store.write().await;
+                store.update_available_models(&snap.email, models);
+                save_store_if_owning(&ctx.state, &store).await;
+            }
+
             if ctx.inspection.is_quota_summary
                 && let Some(buckets) = extract_quota_buckets_from_summary(&resp_bytes, now_unix())
             {
@@ -1452,6 +1461,22 @@ async fn execute_passthrough_loop(
             ctx.excluded.insert(snap.email);
             sleep_jitter(ctx.state.config.failover_jitter).await;
             continue;
+        } else if status == StatusCode::NOT_FOUND
+            && let Some(ref m) = ctx.inspection.model
+        {
+            tracing::warn!(
+                account = %snap.email,
+                model = %m,
+                "upstream 404 NOT_FOUND; marking model unsupported on this account and failing over"
+            );
+            {
+                let mut store = ctx.state.store.write().await;
+                store.mark_model_unsupported(&snap.email, m);
+                save_store_if_owning(&ctx.state, &store).await;
+            }
+            ctx.excluded.insert(snap.email);
+            sleep_jitter(ctx.state.config.failover_jitter).await;
+            continue;
         } else if is_quota_http_error(status, &resp_bytes) {
             let now = now_unix();
             let cached_reset = cached_reset_for(&snap, ctx.inspection.model.as_deref(), now);
@@ -1538,7 +1563,7 @@ fn cached_reset_for(snap: &AccountSnapshot, model: Option<&str>, now: u64) -> Op
     let group = model.map(model_quota_group).unwrap_or("gemini");
     snap.quota_buckets
         .iter()
-        .filter(|b| b.bucket_id.starts_with(group))
+        .filter(|b| crate::store::bucket_quota_group(&b.bucket_id) == group)
         .filter_map(|b| b.reset_at_unix.filter(|&ts| ts > now))
         .min()
 }
