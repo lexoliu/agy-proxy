@@ -1,0 +1,2023 @@
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use tokio::fs;
+
+use crate::config::DEFAULT_PROJECT_ID;
+use crate::error::ProxyError;
+
+/// Upstream 5-hour rolling quota window duration in seconds (5 * 3600).
+pub const FIVE_HOUR_WINDOW_SECS: u64 = 5 * 3_600;
+/// Default lowest-cost Gemini model used to start a `gemini-5h` window.
+pub const DEFAULT_GEMINI_WARMUP_MODEL: &str = "gemini-3.8-flash-low";
+/// Default lowest-cost 3p model used to start a `3p-5h` window.
+pub const DEFAULT_3P_WARMUP_MODEL: &str = "claude-sonnet-5-5-low";
+/// Margin in seconds for distinguishing an unstarted rolling `+5h` reset timestamp from a ticking window.
+const FIVE_HOUR_IDLE_TOLERANCE_SECS: u64 = 60;
+/// Grace period in seconds after starting a 5h window so an immediate `/usage` check keeps it active.
+const FIVE_HOUR_POST_START_GRACE_SECS: u64 = 120;
+/// Max age in seconds before a cached idle 5h quota bucket triggers a `/usage` precheck prior to warmup.
+const FIVE_HOUR_PRECHECK_STALE_SECS: u64 = 60;
+
+/// Runtime operator settings for automatic 5-hour quota window refresh triggered on real traffic.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AutoRefreshConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_auto_refresh_groups")]
+    pub groups: Vec<String>,
+    #[serde(default = "default_gemini_warmup_model")]
+    pub gemini_model: String,
+    #[serde(default = "default_3p_warmup_model")]
+    pub third_party_model: String,
+}
+
+fn default_auto_refresh_groups() -> Vec<String> {
+    vec!["gemini".to_owned()]
+}
+
+fn default_gemini_warmup_model() -> String {
+    DEFAULT_GEMINI_WARMUP_MODEL.to_owned()
+}
+
+fn default_3p_warmup_model() -> String {
+    DEFAULT_3P_WARMUP_MODEL.to_owned()
+}
+
+impl Default for AutoRefreshConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            groups: default_auto_refresh_groups(),
+            gemini_model: default_gemini_warmup_model(),
+            third_party_model: default_3p_warmup_model(),
+        }
+    }
+}
+
+impl AutoRefreshConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Parses a comma-separated group spec (`"gemini"`, `"3p"`, `"all"`, or `"gemini,3p"`).
+    pub fn parse_groups_spec(spec: &str) -> Result<Vec<String>, ProxyError> {
+        let tokens: Vec<String> = spec
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        Self::normalize_groups(&tokens)
+    }
+
+    /// Validates and canonicalizes a list of quota group names (`"gemini"`, `"3p"`, `"all"`).
+    pub fn normalize_groups(raw: &[String]) -> Result<Vec<String>, ProxyError> {
+        if raw.is_empty() {
+            return Err(ProxyError::InvalidHttp(
+                "auto-refresh groups must not be empty (expected `gemini`, `3p`, or `all`)"
+                    .to_owned(),
+            ));
+        }
+        let mut has_gemini = false;
+        let mut has_3p = false;
+        for entry in raw {
+            match entry.trim().to_ascii_lowercase().as_str() {
+                "gemini" => has_gemini = true,
+                "3p" | "claude" | "gpt" => has_3p = true,
+                "all" | "both" => {
+                    has_gemini = true;
+                    has_3p = true;
+                }
+                other => {
+                    return Err(ProxyError::InvalidHttp(format!(
+                        "unknown quota group `{other}` (expected `gemini`, `3p`, or `all`)"
+                    )));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        if has_gemini {
+            out.push("gemini".to_owned());
+        }
+        if has_3p {
+            out.push("3p".to_owned());
+        }
+        Ok(out)
+    }
+
+    /// Returns the configured warmup model for `group` (`"gemini"` or `"3p"`).
+    pub fn model_for_group(&self, group: &str) -> Option<&str> {
+        match group {
+            "gemini" => Some(self.gemini_model.as_str()),
+            "3p" => Some(self.third_party_model.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// Classification of an account's 5-hour quota window for a given quota group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum FiveHourWindowState {
+    /// The 5-hour countdown is already active and will reset at `reset_at_unix`.
+    Active { reset_at_unix: u64 },
+    /// The 5-hour bucket is idle/unstarted (or expired) and eligible for a minimal warmup request.
+    NeedsRefresh { needs_quota_precheck: bool },
+    /// Account/group is disabled, pending recovery, cooled down, or out of weekly quota.
+    Ineligible,
+}
+
+/// An `(account, group, model)` tuple ready to be warmed up by auto-refresh.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoRefreshCandidate {
+    pub email: String,
+    pub group: String,
+    pub model: String,
+    pub needs_quota_precheck: bool,
+}
+
+/// Active cooldown recorded on a model, quota group, or whole account.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CooldownInfo {
+    pub until_unix: u64,
+    pub reason: String,
+}
+
+/// Classification of an account-wide disablement.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DisableKind {
+    Banned,
+    VerificationRequired,
+    ContextLoss,
+    Manual,
+}
+
+impl DisableKind {
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Banned => "BANNED",
+            Self::VerificationRequired => "NEEDS_VERIFICATION",
+            Self::ContextLoss => "ANOMALY[context_loss]",
+            Self::Manual => "DISABLED[manual]",
+        }
+    }
+}
+
+/// Cumulative token & request usage observed passively by the proxy for one account.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UsageTotals {
+    #[serde(default)]
+    pub requests: u64,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub cached_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub thoughts_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_model: Option<String>,
+}
+
+/// Single-turn usage increment extracted from upstream `usageMetadata`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsageDelta {
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub output_tokens: u64,
+    pub thoughts_tokens: u64,
+}
+
+/// Upstream quota bucket snapshot captured passively from `retrieveUserQuotaSummary`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct QuotaBucket {
+    pub bucket_id: String,
+    pub group_name: String,
+    pub remaining_fraction: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at_unix: Option<u64>,
+    #[serde(default)]
+    pub updated_at_unix: u64,
+}
+
+/// Persisted Google account credentials and scheduling state.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountRecord {
+    pub email: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub refresh_token: String,
+    pub access_token: String,
+    pub expires_at_unix: u64,
+    #[serde(default = "default_project_id")]
+    pub project_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled_until_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled_kind: Option<DisableKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pending_recovery_test: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_cooldown: Option<CooldownInfo>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub group_cooldowns: BTreeMap<String, CooldownInfo>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_cooldowns: BTreeMap<String, CooldownInfo>,
+    #[serde(default)]
+    pub usage: UsageTotals,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quota_buckets: Vec<QuotaBucket>,
+    /// Confirmed or locally observed end timestamps for active 5h quota windows, keyed by quota group.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub five_hour_window_until: BTreeMap<String, u64>,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn default_project_id() -> String {
+    DEFAULT_PROJECT_ID.to_owned()
+}
+
+/// Maps a model identifier to its upstream quota bucket group (`"gemini"` or `"3p"`).
+pub fn model_quota_group(model: &str) -> &'static str {
+    let lower = model.to_ascii_lowercase();
+    if lower.contains("claude")
+        || lower.contains("gpt")
+        || lower.contains("opus")
+        || lower.contains("sonnet")
+    {
+        "3p"
+    } else {
+        "gemini"
+    }
+}
+
+/// Maps a quota bucket identifier (e.g. `"gemini-5h"`, `"3p-weekly"`) to its quota group.
+pub fn bucket_quota_group(bucket_id: &str) -> &'static str {
+    if bucket_id.starts_with("3p") {
+        "3p"
+    } else {
+        "gemini"
+    }
+}
+
+/// Formats a duration in seconds compactly (`6d22h`, `4h25m`, `12m30s`, `42s`).
+pub fn format_duration_compact(secs: u64) -> String {
+    if secs >= 86_400 {
+        let days = secs / 86_400;
+        let hours = (secs % 86_400) / 3_600;
+        return if hours > 0 {
+            format!("{days}d{hours}h")
+        } else {
+            format!("{days}d")
+        };
+    }
+    if secs >= 3_600 {
+        let hours = secs / 3_600;
+        let mins = (secs % 3_600) / 60;
+        return if mins > 0 {
+            format!("{hours}h{mins}m")
+        } else {
+            format!("{hours}h")
+        };
+    }
+    if secs >= 60 {
+        let mins = secs / 60;
+        let rem = secs % 60;
+        return if rem > 0 {
+            format!("{mins}m{rem}s")
+        } else {
+            format!("{mins}m")
+        };
+    }
+    format!("{secs}s")
+}
+
+fn format_compact_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.2}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+impl AccountRecord {
+    /// Returns true if the entire account is banned, pending verification, or temporarily disabled at `now`.
+    pub fn is_account_disabled_at(&self, now: u64) -> bool {
+        matches!(
+            self.disabled_kind,
+            Some(DisableKind::Banned | DisableKind::VerificationRequired)
+        ) || self.disabled_until_unix.is_some_and(|until| until > now)
+    }
+
+    /// Returns the latest active cooldown timestamp for `model` on this account, if any.
+    pub fn cooldown_until_for(&self, model: &str, now: u64) -> Option<u64> {
+        let group = model_quota_group(model);
+        let group_until = self
+            .group_cooldowns
+            .get(group)
+            .map(|c| c.until_unix)
+            .filter(|&u| u > now);
+        let model_until = self
+            .model_cooldowns
+            .get(model)
+            .map(|c| c.until_unix)
+            .filter(|&u| u > now);
+        match (group_until, model_until) {
+            (Some(g), Some(m)) => Some(g.max(m)),
+            (Some(g), None) => Some(g),
+            (None, Some(m)) => Some(m),
+            (None, None) => None,
+        }
+    }
+
+    /// Returns true if the account can serve `model` (or non-model endpoints when `None`) at `now`.
+    pub fn is_eligible_at(&self, model: Option<&str>, now: u64) -> bool {
+        if self.is_account_disabled_at(now) || self.pending_recovery_test {
+            return false;
+        }
+        if self
+            .global_cooldown
+            .as_ref()
+            .is_some_and(|c| c.until_unix > now)
+        {
+            return false;
+        }
+        if let Some(m) = model
+            && self.cooldown_until_for(m, now).is_some()
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Clears expired cooldowns and temporary disables at `now` (permanent bans and verification holds remain).
+    pub fn prune_expired(&mut self, now: u64) {
+        if !matches!(
+            self.disabled_kind,
+            Some(DisableKind::Banned | DisableKind::VerificationRequired)
+        ) && self.disabled_until_unix.is_some_and(|until| until <= now)
+        {
+            self.disabled_until_unix = None;
+            self.disabled_kind = None;
+            self.disabled_reason = None;
+        }
+        if self
+            .global_cooldown
+            .as_ref()
+            .is_some_and(|c| c.until_unix <= now)
+        {
+            self.global_cooldown = None;
+        }
+        self.group_cooldowns.retain(|_, info| info.until_unix > now);
+        self.model_cooldowns.retain(|_, info| info.until_unix > now);
+        self.five_hour_window_until.retain(|_, until| *until > now);
+    }
+
+    /// Evaluates whether this account's 5-hour quota window for `group` is active, idle, or ineligible at `now`.
+    pub fn five_hour_window_state(
+        &self,
+        group: &str,
+        warmup_model: &str,
+        now: u64,
+    ) -> FiveHourWindowState {
+        if self.is_account_disabled_at(now) || self.pending_recovery_test {
+            return FiveHourWindowState::Ineligible;
+        }
+        if self
+            .global_cooldown
+            .as_ref()
+            .is_some_and(|c| c.until_unix > now)
+        {
+            return FiveHourWindowState::Ineligible;
+        }
+        if self
+            .group_cooldowns
+            .get(group)
+            .is_some_and(|c| c.until_unix > now)
+        {
+            return FiveHourWindowState::Ineligible;
+        }
+        if self
+            .model_cooldowns
+            .get(warmup_model)
+            .is_some_and(|c| c.until_unix > now)
+        {
+            return FiveHourWindowState::Ineligible;
+        }
+        let weekly_id = format!("{group}-weekly");
+        if let Some(weekly) = self.quota_buckets.iter().find(|b| b.bucket_id == weekly_id)
+            && weekly.remaining_fraction <= 0.0
+            && weekly.reset_at_unix.is_none_or(|ts| ts > now)
+        {
+            return FiveHourWindowState::Ineligible;
+        }
+
+        if let Some(&until) = self.five_hour_window_until.get(group)
+            && until > now
+        {
+            return FiveHourWindowState::Active {
+                reset_at_unix: until,
+            };
+        }
+
+        let bucket_5h_id = format!("{group}-5h");
+        let Some(bucket) = self
+            .quota_buckets
+            .iter()
+            .find(|b| b.bucket_id == bucket_5h_id)
+        else {
+            return FiveHourWindowState::NeedsRefresh {
+                needs_quota_precheck: true,
+            };
+        };
+
+        if bucket.remaining_fraction < 1.0 {
+            return match bucket.reset_at_unix {
+                Some(reset_ts) if reset_ts > now => FiveHourWindowState::Active {
+                    reset_at_unix: reset_ts,
+                },
+                Some(_) => FiveHourWindowState::NeedsRefresh {
+                    needs_quota_precheck: true,
+                },
+                None => {
+                    let est_until = bucket.updated_at_unix.saturating_add(FIVE_HOUR_WINDOW_SECS);
+                    if est_until > now {
+                        FiveHourWindowState::Active {
+                            reset_at_unix: est_until,
+                        }
+                    } else {
+                        FiveHourWindowState::NeedsRefresh {
+                            needs_quota_precheck: true,
+                        }
+                    }
+                }
+            };
+        }
+
+        match bucket.reset_at_unix {
+            Some(reset_ts) if reset_ts <= now => FiveHourWindowState::NeedsRefresh {
+                needs_quota_precheck: true,
+            },
+            Some(reset_ts) => {
+                let window_delta = reset_ts.saturating_sub(bucket.updated_at_unix);
+                if window_delta < FIVE_HOUR_WINDOW_SECS - FIVE_HOUR_IDLE_TOLERANCE_SECS {
+                    FiveHourWindowState::Active {
+                        reset_at_unix: reset_ts,
+                    }
+                } else {
+                    let stale =
+                        now.saturating_sub(bucket.updated_at_unix) > FIVE_HOUR_PRECHECK_STALE_SECS;
+                    FiveHourWindowState::NeedsRefresh {
+                        needs_quota_precheck: stale,
+                    }
+                }
+            }
+            None => {
+                let stale =
+                    now.saturating_sub(bucket.updated_at_unix) > FIVE_HOUR_PRECHECK_STALE_SECS;
+                FiveHourWindowState::NeedsRefresh {
+                    needs_quota_precheck: stale,
+                }
+            }
+        }
+    }
+
+    /// Formats a clear health/cooldown summary at `now`.
+    pub fn status_summary_at(&self, now: u64) -> String {
+        if self.disabled_kind == Some(DisableKind::Banned) {
+            let reason = self.disabled_reason.as_deref().unwrap_or("banned");
+            return format!("BANNED (permanent: {reason})");
+        }
+        if self.disabled_kind == Some(DisableKind::VerificationRequired) {
+            let reason = self
+                .disabled_reason
+                .as_deref()
+                .unwrap_or("verification required");
+            return format!("NEEDS_VERIFICATION ({reason})");
+        }
+        if let Some(until) = self.disabled_until_unix
+            && until > now
+        {
+            let rem = format_duration_compact(until - now);
+            let tag = self
+                .disabled_kind
+                .map(DisableKind::tag)
+                .unwrap_or("DISABLED");
+            let reason = self.disabled_reason.as_deref().unwrap_or("disabled");
+            return format!("{tag} ({rem} left: {reason})");
+        }
+        if self.pending_recovery_test {
+            return "PENDING_RECOVERY_TEST (awaiting recovery check)".to_owned();
+        }
+        if let Some(ref c) = self.global_cooldown
+            && c.until_unix > now
+        {
+            let rem = format_duration_compact(c.until_unix - now);
+            return format!("GLOBAL_COOLDOWN ({rem} left: {})", c.reason);
+        }
+
+        let mut parts = Vec::new();
+        for (g, c) in &self.group_cooldowns {
+            if c.until_unix > now {
+                parts.push(format!(
+                    "group:{g}={}",
+                    format_duration_compact(c.until_unix - now)
+                ));
+            }
+        }
+        for (m, c) in &self.model_cooldowns {
+            if c.until_unix > now {
+                parts.push(format!(
+                    "{m}={}",
+                    format_duration_compact(c.until_unix - now)
+                ));
+            }
+        }
+        if parts.is_empty() {
+            "READY".to_owned()
+        } else {
+            format!("QUOTA_COOLDOWN [{}]", parts.join(", "))
+        }
+    }
+
+    /// Formats tracked proxy token usage at `now`.
+    pub fn usage_line_at(&self, now: u64) -> String {
+        if self.usage.requests == 0 {
+            return "usage: reqs=0".to_owned();
+        }
+        let last = self
+            .usage
+            .last_used_unix
+            .map(|ts| {
+                format!(
+                    ", last={} ago",
+                    format_duration_compact(now.saturating_sub(ts))
+                )
+            })
+            .unwrap_or_default();
+        let model = self
+            .usage
+            .last_model
+            .as_deref()
+            .map(|m| format!(", model={m}"))
+            .unwrap_or_default();
+        format!(
+            "usage: reqs={} in={} cache={} out={} think={}{}{}",
+            self.usage.requests,
+            format_compact_tokens(self.usage.input_tokens),
+            format_compact_tokens(self.usage.cached_tokens),
+            format_compact_tokens(self.usage.output_tokens),
+            format_compact_tokens(self.usage.thoughts_tokens),
+            model,
+            last,
+        )
+    }
+
+    /// Formats the latest upstream quota buckets observed for this account at `now`.
+    pub fn quota_line_at(&self, now: u64) -> String {
+        if self.quota_buckets.is_empty() {
+            return "quota: not yet observed via agy".to_owned();
+        }
+        let items: Vec<String> = self
+            .quota_buckets
+            .iter()
+            .map(|b| {
+                let pct = (b.remaining_fraction.clamp(0.0, 1.0)) * 100.0;
+                match b.reset_at_unix {
+                    Some(ts) if ts > now => {
+                        format!(
+                            "{}={:.1}% (resets in {})",
+                            b.bucket_id,
+                            pct,
+                            format_duration_compact(ts - now)
+                        )
+                    }
+                    Some(_) => format!("{}={:.1}% (reset passed)", b.bucket_id, pct),
+                    None => format!("{}={:.1}%", b.bucket_id, pct),
+                }
+            })
+            .collect();
+        format!("quota: {}", items.join(", "))
+    }
+
+    /// Returns metadata footer (`usage · project · token expiry · last quota probe`) at `now`.
+    pub fn meta_line_at(&self, now: u64) -> String {
+        format_account_meta_line(
+            &self.usage,
+            &self.project_id,
+            self.expires_at_unix,
+            &self.quota_buckets,
+            now,
+        )
+    }
+
+    /// Finds the earliest future reset timestamp among cached buckets matching `group`.
+    pub fn cached_group_reset_at(&self, group: &str, now: u64) -> Option<u64> {
+        self.quota_buckets
+            .iter()
+            .filter(|b| b.bucket_id.starts_with(group))
+            .filter_map(|b| b.reset_at_unix.filter(|&ts| ts > now))
+            .min()
+    }
+}
+
+/// Renders a 14-cell quota progress bar (`████████████░░`) for `remaining_fraction` in `0.0..=1.0`.
+pub fn format_quota_bar(remaining_fraction: f64) -> String {
+    const WIDTH: usize = 14;
+    let clamped = remaining_fraction.clamp(0.0, 1.0);
+    let filled = ((clamped * WIDTH as f64).round() as usize).min(WIDTH);
+    let empty = WIDTH - filled;
+    format!("{}{}", "█".repeat(filled), "░".repeat(empty))
+}
+
+/// Formats quota buckets with aligned progress bars, percentages, and reset countdowns.
+pub fn format_quota_bucket_lines(buckets: &[QuotaBucket], now: u64) -> Vec<String> {
+    if buckets.is_empty() {
+        return vec!["  (quota not yet observed)".to_owned()];
+    }
+    let width = buckets
+        .iter()
+        .map(|b| b.bucket_id.len())
+        .max()
+        .unwrap_or(13)
+        .max(13);
+    buckets
+        .iter()
+        .map(|b| {
+            let pct = b.remaining_fraction.clamp(0.0, 1.0) * 100.0;
+            let bar = format_quota_bar(b.remaining_fraction);
+            let reset = match b.reset_at_unix {
+                Some(ts) if ts > now => format!("resets in {}", format_duration_compact(ts - now)),
+                Some(_) => "reset passed".to_owned(),
+                None => "-".to_owned(),
+            };
+            format!("  {:<width$}  {bar} {:5.1}%  {reset}", b.bucket_id, pct)
+        })
+        .collect()
+}
+
+/// Formats the compact `·`-separated metadata line shared by live and cached `accounts` views.
+pub fn format_account_meta_line(
+    usage: &UsageTotals,
+    project_id: &str,
+    expires_at_unix: u64,
+    quota_buckets: &[QuotaBucket],
+    now: u64,
+) -> String {
+    let mut parts = Vec::new();
+    if usage.requests == 0 {
+        parts.push("reqs=0".to_owned());
+    } else {
+        parts.push(format!(
+            "reqs={} in={} cache={} out={} think={}",
+            usage.requests,
+            format_compact_tokens(usage.input_tokens),
+            format_compact_tokens(usage.cached_tokens),
+            format_compact_tokens(usage.output_tokens),
+            format_compact_tokens(usage.thoughts_tokens),
+        ));
+    }
+    if let Some(ts) = usage.last_used_unix {
+        parts.push(format!(
+            "used {} ago",
+            format_duration_compact(now.saturating_sub(ts))
+        ));
+    }
+    parts.push(format!("project={project_id}"));
+    if expires_at_unix > now && expires_at_unix != u64::MAX {
+        parts.push(format!(
+            "token expires in {}",
+            format_duration_compact(expires_at_unix - now)
+        ));
+    } else if expires_at_unix <= now {
+        parts.push("token expired".to_owned());
+    }
+    if let Some(probed_at) = quota_buckets.iter().map(|b| b.updated_at_unix).max()
+        && probed_at > 0
+    {
+        parts.push(format!(
+            "probed {} ago",
+            format_duration_compact(now.saturating_sub(probed_at))
+        ));
+    }
+    format!("  {}", parts.join(" · "))
+}
+
+/// On-disk JSON envelope for multi-account state.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StateFile {
+    #[serde(default = "default_version")]
+    pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_model: Option<String>,
+    #[serde(default, skip_serializing_if = "AutoRefreshConfig::is_default")]
+    pub auto_refresh: AutoRefreshConfig,
+    #[serde(default)]
+    pub accounts: Vec<AccountRecord>,
+}
+
+fn default_version() -> u32 {
+    1
+}
+
+/// Immutable snapshot passed to a single request attempt.
+#[derive(Debug, Clone)]
+pub struct AccountSnapshot {
+    pub index: usize,
+    pub email: String,
+    pub access_token: String,
+    pub refresh_token: String,
+    pub expires_at_unix: u64,
+    pub project_id: String,
+    pub quota_buckets: Vec<QuotaBucket>,
+}
+
+impl AccountSnapshot {
+    fn from_record(index: usize, rec: &AccountRecord) -> Self {
+        Self {
+            index,
+            email: rec.email.clone(),
+            access_token: rec.access_token.clone(),
+            refresh_token: rec.refresh_token.clone(),
+            expires_at_unix: rec.expires_at_unix,
+            project_id: rec.project_id.clone(),
+            quota_buckets: rec.quota_buckets.clone(),
+        }
+    }
+}
+
+/// Reason no account could be selected for a request.
+#[derive(Debug, Clone)]
+pub struct SelectionFailure {
+    pub all_quota_only: bool,
+    pub summary: String,
+}
+
+/// In-memory and disk-backed fill-first account pool.
+#[derive(Debug)]
+pub struct AccountStore {
+    path: PathBuf,
+    active_model: Option<String>,
+    auto_refresh: AutoRefreshConfig,
+    accounts: Vec<AccountRecord>,
+}
+
+impl AccountStore {
+    /// Loads the account state from disk, returning an empty store if the file does not exist.
+    pub async fn load(path: PathBuf) -> Result<Self, ProxyError> {
+        match fs::read(&path).await {
+            Ok(bytes) => {
+                let state: StateFile = serde_json::from_slice(&bytes)?;
+                Ok(Self {
+                    path,
+                    active_model: state.active_model,
+                    auto_refresh: state.auto_refresh,
+                    accounts: state.accounts,
+                })
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self {
+                path,
+                active_model: None,
+                auto_refresh: AutoRefreshConfig::default(),
+                accounts: Vec::new(),
+            }),
+            Err(err) => Err(ProxyError::Io(err)),
+        }
+    }
+
+    /// Creates an in-memory store bound to `path` (useful for tests).
+    pub fn new(path: PathBuf, accounts: Vec<AccountRecord>) -> Self {
+        Self {
+            path,
+            active_model: None,
+            auto_refresh: AutoRefreshConfig::default(),
+            accounts,
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn active_model(&self) -> Option<&str> {
+        self.active_model.as_deref()
+    }
+
+    pub fn auto_refresh(&self) -> &AutoRefreshConfig {
+        &self.auto_refresh
+    }
+
+    /// Updates persisted runtime settings for 5-hour quota auto-refresh.
+    pub fn update_auto_refresh(
+        &mut self,
+        enabled: Option<bool>,
+        groups: Option<Vec<String>>,
+        gemini_model: Option<String>,
+        third_party_model: Option<String>,
+    ) -> Result<AutoRefreshConfig, ProxyError> {
+        let mut next = self.auto_refresh.clone();
+        if let Some(en) = enabled {
+            next.enabled = en;
+        }
+        if let Some(raw_groups) = groups {
+            next.groups = AutoRefreshConfig::normalize_groups(&raw_groups)?;
+        }
+        if let Some(m) = gemini_model {
+            let trimmed = m.trim();
+            if trimmed.is_empty() {
+                return Err(ProxyError::InvalidHttp(
+                    "gemini_model must not be empty".to_owned(),
+                ));
+            }
+            next.gemini_model = trimmed.to_owned();
+        }
+        if let Some(m) = third_party_model {
+            let trimmed = m.trim();
+            if trimmed.is_empty() {
+                return Err(ProxyError::InvalidHttp(
+                    "third_party_model must not be empty".to_owned(),
+                ));
+            }
+            next.third_party_model = trimmed.to_owned();
+        }
+        self.auto_refresh = next.clone();
+        Ok(next)
+    }
+
+    /// Lists all `(account, group, model)` pairs whose 5-hour window is currently idle/unstarted at `now`.
+    pub fn auto_refresh_candidates(
+        &self,
+        cfg: &AutoRefreshConfig,
+        now: u64,
+    ) -> Vec<AutoRefreshCandidate> {
+        let mut out = Vec::new();
+        for acc in &self.accounts {
+            for group in &cfg.groups {
+                let Some(model) = cfg.model_for_group(group) else {
+                    continue;
+                };
+                if let FiveHourWindowState::NeedsRefresh {
+                    needs_quota_precheck,
+                } = acc.five_hour_window_state(group, model, now)
+                {
+                    out.push(AutoRefreshCandidate {
+                        email: acc.email.clone(),
+                        group: group.clone(),
+                        model: model.to_owned(),
+                        needs_quota_precheck,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// Records that a real generation request succeeded on `(email, group)` at `now`,
+    /// marking an idle 5h window active without extending an already-ticking window.
+    pub fn note_five_hour_activity(&mut self, email: &str, group: &str, now: u64) -> bool {
+        let Some(acc) = self.find_mut(email) else {
+            return false;
+        };
+        if acc
+            .five_hour_window_until
+            .get(group)
+            .is_some_and(|&until| until > now)
+        {
+            return false;
+        }
+        let bucket_5h_id = format!("{group}-5h");
+        if let Some(b) = acc
+            .quota_buckets
+            .iter()
+            .find(|b| b.bucket_id == bucket_5h_id)
+            && let Some(reset_ts) = b.reset_at_unix
+            && reset_ts > now
+            && (b.remaining_fraction < 1.0
+                || reset_ts.saturating_sub(b.updated_at_unix)
+                    < FIVE_HOUR_WINDOW_SECS - FIVE_HOUR_IDLE_TOLERANCE_SECS)
+        {
+            acc.five_hour_window_until
+                .insert(group.to_owned(), reset_ts);
+            return true;
+        }
+        acc.five_hour_window_until
+            .insert(group.to_owned(), now.saturating_add(FIVE_HOUR_WINDOW_SECS));
+        true
+    }
+
+    /// Marks `(email, group)` as having started a fresh 5-hour window at `now`.
+    pub fn mark_five_hour_window_started(&mut self, email: &str, group: &str, now: u64) {
+        if let Some(acc) = self.find_mut(email) {
+            acc.five_hour_window_until
+                .insert(group.to_owned(), now.saturating_add(FIVE_HOUR_WINDOW_SECS));
+        }
+    }
+
+    /// Records the most recent model in use, preferring streaming generation turns over background calls.
+    pub fn note_active_model(&mut self, model: &str, is_streaming: bool) -> bool {
+        if !is_streaming && self.active_model.is_some() {
+            return false;
+        }
+        if self.active_model.as_deref() == Some(model) {
+            return false;
+        }
+        self.active_model = Some(model.to_owned());
+        true
+    }
+
+    pub fn accounts(&self) -> &[AccountRecord] {
+        &self.accounts
+    }
+
+    /// Atomically writes the current state to disk with restrictive permissions (`0600` on Unix).
+    pub async fn save(&self) -> Result<(), ProxyError> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent).await?;
+        }
+        let state = StateFile {
+            version: 1,
+            active_model: self.active_model.clone(),
+            auto_refresh: self.auto_refresh.clone(),
+            accounts: self.accounts.clone(),
+        };
+        let mut data = serde_json::to_vec_pretty(&state)?;
+        data.push(b'\n');
+
+        let tmp = self.path.with_extension("json.tmp");
+        fs::write(&tmp, &data).await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perm = std::fs::Permissions::from_mode(0o600);
+            fs::set_permissions(&tmp, perm).await?;
+        }
+        fs::rename(&tmp, &self.path).await?;
+        Ok(())
+    }
+
+    /// Picks the lowest-index account eligible for `model` that is not in `excluded`.
+    pub fn select_fill_first(
+        &mut self,
+        model: Option<&str>,
+        excluded: &HashSet<String>,
+        now: u64,
+    ) -> Result<AccountSnapshot, SelectionFailure> {
+        for acc in &mut self.accounts {
+            acc.prune_expired(now);
+        }
+
+        for (idx, acc) in self.accounts.iter().enumerate() {
+            if excluded.contains(&acc.email) {
+                continue;
+            }
+            if acc.is_eligible_at(model, now) {
+                return Ok(AccountSnapshot::from_record(idx, acc));
+            }
+        }
+
+        if self.accounts.is_empty() {
+            return Err(SelectionFailure {
+                all_quota_only: false,
+                summary: "no Google accounts logged in; run `agy-proxy login` first".to_owned(),
+            });
+        }
+
+        let any_disabled = self.accounts.iter().any(|a| a.is_account_disabled_at(now));
+        let details: Vec<String> = self
+            .accounts
+            .iter()
+            .enumerate()
+            .map(|(i, a)| format!("[{i}] {}: {}", a.email, a.status_summary_at(now)))
+            .collect();
+
+        Err(SelectionFailure {
+            all_quota_only: !any_disabled,
+            summary: details.join("; "),
+        })
+    }
+
+    /// Returns whether `email` is eligible to serve `model` at `now`.
+    pub fn is_account_eligible(&self, email: &str, model: Option<&str>, now: u64) -> bool {
+        self.accounts
+            .iter()
+            .find(|a| a.email.eq_ignore_ascii_case(email))
+            .is_some_and(|a| a.is_eligible_at(model, now))
+    }
+
+    /// Returns true if any non-excluded account is eligible for `model` at `now`.
+    pub fn has_eligible_for(
+        &self,
+        model: Option<&str>,
+        excluded: &HashSet<String>,
+        now: u64,
+    ) -> bool {
+        self.accounts
+            .iter()
+            .any(|a| !excluded.contains(&a.email) && a.is_eligible_at(model, now))
+    }
+
+    /// Routes `/usage` and metadata queries to the active model's fill-first account,
+    /// falling back to the earliest-resetting non-disabled account if all are cooled down.
+    pub fn select_for_usage_or_metadata(
+        &mut self,
+        active_model: Option<&str>,
+        excluded: &HashSet<String>,
+        now: u64,
+    ) -> Result<AccountSnapshot, SelectionFailure> {
+        match self.select_fill_first(active_model, excluded, now) {
+            Ok(snap) => Ok(snap),
+            Err(err) => {
+                let Some(model) = active_model else {
+                    return Err(err);
+                };
+                if let Some((idx, acc)) = self
+                    .accounts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, a)| !excluded.contains(&a.email) && a.is_eligible_at(None, now))
+                    .min_by_key(|(idx, a)| (a.cooldown_until_for(model, now).unwrap_or(0), *idx))
+                {
+                    return Ok(AccountSnapshot::from_record(idx, acc));
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Inserts or updates an account (preserving priority order, usage, and label for existing emails).
+    pub fn upsert_account(&mut self, mut record: AccountRecord) -> usize {
+        if let Some((idx, slot)) = self
+            .accounts
+            .iter_mut()
+            .enumerate()
+            .find(|(_, a)| a.email.eq_ignore_ascii_case(&record.email))
+        {
+            if record.label.is_none() {
+                record.label = slot.label.clone();
+            }
+            record.usage = slot.usage.clone();
+            record.quota_buckets = slot.quota_buckets.clone();
+            record.five_hour_window_until = slot.five_hour_window_until.clone();
+            *slot = record;
+            return idx;
+        }
+        self.accounts.push(record);
+        self.accounts.len() - 1
+    }
+
+    pub fn update_token(&mut self, email: &str, access_token: String, expires_at_unix: u64) {
+        if let Some(acc) = self.find_mut(email) {
+            acc.access_token = access_token;
+            acc.expires_at_unix = expires_at_unix;
+        }
+    }
+
+    pub fn update_project(&mut self, email: &str, project_id: String) -> bool {
+        if let Some(acc) = self.find_mut(email)
+            && acc.project_id != project_id
+        {
+            acc.project_id = project_id;
+            return true;
+        }
+        false
+    }
+
+    pub fn record_usage(&mut self, email: &str, model: Option<&str>, delta: &UsageDelta, now: u64) {
+        if let Some(acc) = self.find_mut(email) {
+            acc.usage.requests = acc.usage.requests.saturating_add(1);
+            let non_cached = delta.prompt_tokens.saturating_sub(delta.cached_tokens);
+            acc.usage.input_tokens = acc.usage.input_tokens.saturating_add(non_cached);
+            acc.usage.cached_tokens = acc.usage.cached_tokens.saturating_add(delta.cached_tokens);
+            acc.usage.output_tokens = acc.usage.output_tokens.saturating_add(delta.output_tokens);
+            acc.usage.thoughts_tokens = acc
+                .usage
+                .thoughts_tokens
+                .saturating_add(delta.thoughts_tokens);
+            acc.usage.last_used_unix = Some(now);
+            if let Some(m) = model {
+                acc.usage.last_model = Some(m.to_owned());
+            }
+        }
+    }
+
+    /// Updates observed upstream quota buckets, cools down exhausted groups, and clears
+    /// group cooldowns (plus stale per-model cooldowns on reset) when all buckets for a group are > 0%.
+    pub fn update_quota_buckets(&mut self, email: &str, buckets: Vec<QuotaBucket>, now: u64) {
+        let Some(acc) = self.find_mut(email) else {
+            return;
+        };
+        for group in ["gemini", "3p"] {
+            let mut saw_group = false;
+            let mut has_exhausted = false;
+            for b in buckets
+                .iter()
+                .filter(|b| bucket_quota_group(&b.bucket_id) == group)
+            {
+                saw_group = true;
+                if b.remaining_fraction <= 0.0 {
+                    has_exhausted = true;
+                    if let Some(reset_at) = b.reset_at_unix
+                        && reset_at > now
+                    {
+                        let existing_until = acc
+                            .group_cooldowns
+                            .get(group)
+                            .map(|c| c.until_unix)
+                            .unwrap_or(0);
+                        if reset_at > existing_until {
+                            acc.group_cooldowns.insert(
+                                group.to_owned(),
+                                CooldownInfo {
+                                    until_unix: reset_at,
+                                    reason: format!("{} remaining=0%", b.bucket_id),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            if saw_group && !has_exhausted {
+                let had_group_cooldown = acc.group_cooldowns.remove(group).is_some();
+                let had_zero_bucket = acc.quota_buckets.iter().any(|b| {
+                    bucket_quota_group(&b.bucket_id) == group && b.remaining_fraction <= 0.0
+                });
+                if had_group_cooldown || had_zero_bucket {
+                    acc.model_cooldowns
+                        .retain(|m, _| model_quota_group(m) != group);
+                }
+            }
+            let bucket_5h_id = format!("{group}-5h");
+            if let Some(b) = buckets.iter().find(|b| b.bucket_id == bucket_5h_id) {
+                let is_ticking = match b.reset_at_unix {
+                    Some(reset_ts) if reset_ts > now => {
+                        b.remaining_fraction < 1.0
+                            || reset_ts.saturating_sub(now)
+                                < FIVE_HOUR_WINDOW_SECS - FIVE_HOUR_IDLE_TOLERANCE_SECS
+                    }
+                    _ => false,
+                };
+                if is_ticking && let Some(reset_ts) = b.reset_at_unix {
+                    acc.five_hour_window_until
+                        .insert(group.to_owned(), reset_ts);
+                } else {
+                    let keep_recent =
+                        acc.five_hour_window_until
+                            .get(group)
+                            .copied()
+                            .is_some_and(|until| {
+                                until > now
+                                    && b.reset_at_unix.is_none_or(|ts| {
+                                        ts <= until.saturating_add(FIVE_HOUR_POST_START_GRACE_SECS)
+                                    })
+                            });
+                    if !keep_recent {
+                        acc.five_hour_window_until.remove(group);
+                    }
+                }
+            }
+        }
+        acc.quota_buckets = buckets;
+    }
+
+    pub fn mark_model_cooldown(
+        &mut self,
+        email: &str,
+        model: &str,
+        duration: Duration,
+        reason: String,
+        now: u64,
+    ) {
+        if let Some(acc) = self.find_mut(email) {
+            let until = now.saturating_add(duration.as_secs().max(1));
+            acc.model_cooldowns.insert(
+                model.to_owned(),
+                CooldownInfo {
+                    until_unix: until,
+                    reason,
+                },
+            );
+        }
+    }
+
+    pub fn mark_group_cooldown(
+        &mut self,
+        email: &str,
+        group: &str,
+        duration: Duration,
+        reason: String,
+        now: u64,
+    ) {
+        if let Some(acc) = self.find_mut(email) {
+            let until = now.saturating_add(duration.as_secs().max(1));
+            acc.group_cooldowns.insert(
+                group.to_owned(),
+                CooldownInfo {
+                    until_unix: until,
+                    reason,
+                },
+            );
+        }
+    }
+
+    pub fn mark_global_cooldown(
+        &mut self,
+        email: &str,
+        duration: Duration,
+        reason: String,
+        now: u64,
+    ) {
+        if let Some(acc) = self.find_mut(email) {
+            let until = now.saturating_add(duration.as_secs().max(1));
+            acc.global_cooldown = Some(CooldownInfo {
+                until_unix: until,
+                reason,
+            });
+        }
+    }
+
+    /// Permanently bans (`DisableKind::Banned`) or temporarily disables an account.
+    /// Context-loss disables require passing a recovery probe once their cooldown expires.
+    pub fn disable_account(
+        &mut self,
+        target: &str,
+        kind: DisableKind,
+        duration: Duration,
+        reason: String,
+        now: u64,
+    ) -> Result<String, ProxyError> {
+        let idx = self.resolve_index(target)?;
+        let acc = &mut self.accounts[idx];
+        match kind {
+            DisableKind::Banned => {
+                acc.disabled_until_unix = Some(u64::MAX);
+                acc.pending_recovery_test = false;
+            }
+            DisableKind::VerificationRequired => {
+                acc.disabled_until_unix = None;
+                acc.pending_recovery_test = false;
+            }
+            DisableKind::ContextLoss => {
+                acc.disabled_until_unix = Some(now.saturating_add(duration.as_secs().max(1)));
+                acc.pending_recovery_test = true;
+            }
+            DisableKind::Manual => {
+                acc.disabled_until_unix = Some(now.saturating_add(duration.as_secs().max(1)));
+                acc.pending_recovery_test = false;
+            }
+        }
+        acc.disabled_kind = Some(kind);
+        acc.disabled_reason = Some(reason);
+        Ok(acc.email.clone())
+    }
+
+    /// Clears `DisableKind::VerificationRequired` once an account passes `/usage` or eligibility.
+    pub fn clear_verification_required(&mut self, email: &str) -> bool {
+        if let Some(acc) = self.find_mut(email)
+            && acc.disabled_kind == Some(DisableKind::VerificationRequired)
+        {
+            acc.disabled_until_unix = None;
+            acc.disabled_kind = None;
+            acc.disabled_reason = None;
+            acc.pending_recovery_test = false;
+            return true;
+        }
+        false
+    }
+
+    /// Re-enables a disabled account and optionally clears active cooldowns.
+    pub fn enable_account(
+        &mut self,
+        target: &str,
+        clear_cooldowns: bool,
+    ) -> Result<String, ProxyError> {
+        let idx = self.resolve_index(target)?;
+        let acc = &mut self.accounts[idx];
+        acc.disabled_until_unix = None;
+        acc.disabled_kind = None;
+        acc.disabled_reason = None;
+        acc.pending_recovery_test = false;
+        if clear_cooldowns {
+            acc.global_cooldown = None;
+            acc.group_cooldowns.clear();
+            acc.model_cooldowns.clear();
+        }
+        Ok(acc.email.clone())
+    }
+
+    /// Returns an immutable snapshot for `target` (email, label, or 0-based index).
+    pub fn snapshot_for_target(&self, target: &str) -> Result<AccountSnapshot, ProxyError> {
+        let idx = self.resolve_index(target)?;
+        Ok(AccountSnapshot::from_record(idx, &self.accounts[idx]))
+    }
+
+    /// Prunes expired disables/cooldowns and returns accounts awaiting a recovery verification test.
+    pub fn accounts_pending_recovery_at(&mut self, now: u64) -> Vec<AccountSnapshot> {
+        let mut out = Vec::new();
+        for (idx, acc) in self.accounts.iter_mut().enumerate() {
+            acc.prune_expired(now);
+            if acc.pending_recovery_test
+                && acc.disabled_kind != Some(DisableKind::Banned)
+                && !acc.is_account_disabled_at(now)
+            {
+                out.push(AccountSnapshot::from_record(idx, acc));
+            }
+        }
+        out
+    }
+
+    /// Marks a `PENDING_RECOVERY_TEST` account as verified healthy and eligible again.
+    pub fn mark_recovery_passed(&mut self, email: &str) {
+        if let Some(acc) = self.find_mut(email) {
+            acc.disabled_until_unix = None;
+            acc.disabled_kind = None;
+            acc.disabled_reason = None;
+            acc.pending_recovery_test = false;
+        }
+    }
+
+    /// Moves `target` to index 0 (highest fill-first priority).
+    pub fn promote_account(&mut self, target: &str) -> Result<String, ProxyError> {
+        let idx = self.resolve_index(target)?;
+        let rec = self.accounts.remove(idx);
+        let email = rec.email.clone();
+        self.accounts.insert(0, rec);
+        Ok(email)
+    }
+
+    pub fn remove_account(&mut self, target: &str) -> Result<String, ProxyError> {
+        let idx = self.resolve_index(target)?;
+        Ok(self.accounts.remove(idx).email)
+    }
+
+    fn find_mut(&mut self, email: &str) -> Option<&mut AccountRecord> {
+        self.accounts
+            .iter_mut()
+            .find(|a| a.email.eq_ignore_ascii_case(email))
+    }
+
+    fn resolve_index(&self, target: &str) -> Result<usize, ProxyError> {
+        if let Ok(idx) = target.parse::<usize>()
+            && idx < self.accounts.len()
+        {
+            return Ok(idx);
+        }
+        self.accounts
+            .iter()
+            .position(|a| {
+                a.email.eq_ignore_ascii_case(target)
+                    || a.label
+                        .as_deref()
+                        .is_some_and(|l| l.eq_ignore_ascii_case(target))
+            })
+            .ok_or_else(|| ProxyError::AccountNotFound(target.to_owned()))
+    }
+}
+
+/// Returns current Unix timestamp in seconds.
+pub fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_account(email: &str) -> AccountRecord {
+        AccountRecord {
+            email: email.to_owned(),
+            label: None,
+            refresh_token: "rt".to_owned(),
+            access_token: format!("at-{email}"),
+            expires_at_unix: u64::MAX,
+            project_id: DEFAULT_PROJECT_ID.to_owned(),
+            disabled_until_unix: None,
+            disabled_kind: None,
+            disabled_reason: None,
+            pending_recovery_test: false,
+            global_cooldown: None,
+            group_cooldowns: BTreeMap::new(),
+            model_cooldowns: BTreeMap::new(),
+            usage: UsageTotals::default(),
+            quota_buckets: Vec::new(),
+            five_hour_window_until: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn fill_first_picks_lowest_eligible_and_recovers_after_cooldown() {
+        let mut store = AccountStore::new(
+            PathBuf::from("/tmp/unused.json"),
+            vec![
+                dummy_account("a@example.com"),
+                dummy_account("b@example.com"),
+            ],
+        );
+        let empty = HashSet::new();
+
+        let first = store
+            .select_fill_first(Some("gemini-4-carbon-high"), &empty, 1_000)
+            .unwrap();
+        assert_eq!(first.email, "a@example.com");
+
+        store.mark_model_cooldown(
+            "a@example.com",
+            "gemini-4-carbon-high",
+            Duration::from_secs(60),
+            "429".to_owned(),
+            1_000,
+        );
+
+        let fallback = store
+            .select_fill_first(Some("gemini-4-carbon-high"), &empty, 1_010)
+            .unwrap();
+        assert_eq!(fallback.email, "b@example.com");
+
+        let other_model = store
+            .select_fill_first(Some("gemini-3.5-flash"), &empty, 1_010)
+            .unwrap();
+        assert_eq!(other_model.email, "a@example.com");
+
+        let recovered = store
+            .select_fill_first(Some("gemini-4-carbon-high"), &empty, 1_061)
+            .unwrap();
+        assert_eq!(recovered.email, "a@example.com");
+    }
+
+    #[test]
+    fn whole_account_disable_blocks_all_models_and_endpoints() {
+        let mut store = AccountStore::new(
+            PathBuf::from("/tmp/unused.json"),
+            vec![
+                dummy_account("a@example.com"),
+                dummy_account("b@example.com"),
+            ],
+        );
+        let empty = HashSet::new();
+
+        store
+            .disable_account(
+                "a@example.com",
+                DisableKind::ContextLoss,
+                Duration::from_secs(3_600),
+                "context loss".to_owned(),
+                2_000,
+            )
+            .unwrap();
+
+        assert_eq!(
+            store.select_fill_first(None, &empty, 2_100).unwrap().email,
+            "b@example.com"
+        );
+        assert_eq!(
+            store
+                .select_fill_first(Some("gemini-3.5-flash"), &empty, 2_100)
+                .unwrap()
+                .email,
+            "b@example.com"
+        );
+
+        store.enable_account("a@example.com", false).unwrap();
+        assert_eq!(
+            store.select_fill_first(None, &empty, 2_100).unwrap().email,
+            "a@example.com"
+        );
+    }
+
+    #[test]
+    fn zero_remaining_quota_bucket_cools_group_until_reset() {
+        let mut store = AccountStore::new(
+            PathBuf::from("/tmp/unused.json"),
+            vec![
+                dummy_account("a@example.com"),
+                dummy_account("b@example.com"),
+            ],
+        );
+        let empty = HashSet::new();
+
+        store.update_quota_buckets(
+            "a@example.com",
+            vec![QuotaBucket {
+                bucket_id: "gemini-5h".to_owned(),
+                group_name: "Gemini Models".to_owned(),
+                remaining_fraction: 0.0,
+                reset_at_unix: Some(5_000),
+                updated_at_unix: 2_000,
+            }],
+            2_000,
+        );
+
+        assert_eq!(
+            store
+                .select_fill_first(Some("gemini-4-hydrogen-high"), &empty, 2_500)
+                .unwrap()
+                .email,
+            "b@example.com"
+        );
+        assert_eq!(
+            store
+                .select_fill_first(Some("gemini-4-hydrogen-high"), &empty, 5_001)
+                .unwrap()
+                .email,
+            "a@example.com"
+        );
+    }
+
+    #[test]
+    fn usage_selection_follows_active_model_and_falls_back_when_all_cooled() {
+        let mut store = AccountStore::new(
+            PathBuf::from("/tmp/unused.json"),
+            vec![
+                dummy_account("a@example.com"),
+                dummy_account("b@example.com"),
+            ],
+        );
+        let empty = HashSet::new();
+
+        assert!(store.note_active_model("gemini-4-carbon-high", true));
+        // Background non-streaming call must not overwrite streaming active model.
+        assert!(!store.note_active_model("gemini-2.5-flash-lite", false));
+        assert_eq!(store.active_model(), Some("gemini-4-carbon-high"));
+
+        store.mark_group_cooldown(
+            "a@example.com",
+            "gemini",
+            Duration::from_secs(300),
+            "exhausted".to_owned(),
+            1_000,
+        );
+        assert_eq!(
+            store
+                .select_for_usage_or_metadata(Some("gemini-4-carbon-high"), &empty, 1_010)
+                .unwrap()
+                .email,
+            "b@example.com"
+        );
+
+        // Cooling B for shorter duration than A falls back to B when both are cooled.
+        store.mark_group_cooldown(
+            "b@example.com",
+            "gemini",
+            Duration::from_secs(60),
+            "exhausted".to_owned(),
+            1_000,
+        );
+        assert_eq!(
+            store
+                .select_for_usage_or_metadata(Some("gemini-4-carbon-high"), &empty, 1_010)
+                .unwrap()
+                .email,
+            "b@example.com"
+        );
+    }
+
+    #[test]
+    fn banned_is_permanent_and_context_loss_requires_recovery_test() {
+        let mut store = AccountStore::new(
+            PathBuf::from("/tmp/unused.json"),
+            vec![
+                dummy_account("banned@example.com"),
+                dummy_account("anomaly@example.com"),
+                dummy_account("ok@example.com"),
+            ],
+        );
+        let empty = HashSet::new();
+
+        store
+            .disable_account(
+                "banned@example.com",
+                DisableKind::Banned,
+                Duration::from_secs(60),
+                "ToS".to_owned(),
+                1_000,
+            )
+            .unwrap();
+        store
+            .disable_account(
+                "anomaly@example.com",
+                DisableKind::ContextLoss,
+                Duration::from_secs(60),
+                "prompt dropped".to_owned(),
+                1_000,
+            )
+            .unwrap();
+
+        // Even far in the future, banned stays BANNED and anomaly awaits recovery verification.
+        assert_eq!(
+            store.select_fill_first(None, &empty, 10_000).unwrap().email,
+            "ok@example.com"
+        );
+        assert!(
+            store.accounts()[0]
+                .status_summary_at(10_000)
+                .starts_with("BANNED (permanent:")
+        );
+        assert!(
+            store.accounts()[1]
+                .status_summary_at(10_000)
+                .starts_with("PENDING_RECOVERY_TEST")
+        );
+
+        let pending = store.accounts_pending_recovery_at(10_000);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].email, "anomaly@example.com");
+
+        // Passing recovery test restores anomaly account back ahead of ok@example.com.
+        store.mark_recovery_passed("anomaly@example.com");
+        assert_eq!(
+            store.select_fill_first(None, &empty, 10_000).unwrap().email,
+            "anomaly@example.com"
+        );
+    }
+
+    #[test]
+    fn quota_bar_bucket_lines_and_meta_line_format_cleanly() {
+        assert_eq!(format_quota_bar(1.0), "██████████████");
+        assert_eq!(format_quota_bar(0.0), "░░░░░░░░░░░░░░");
+        assert_eq!(format_quota_bar(0.5), "███████░░░░░░░");
+        assert_eq!(format_quota_bar(-0.2), "░░░░░░░░░░░░░░");
+
+        let buckets = vec![
+            QuotaBucket {
+                bucket_id: "gemini-weekly".to_owned(),
+                group_name: "Gemini".to_owned(),
+                remaining_fraction: 0.86,
+                reset_at_unix: Some(1_000 + 3_600 * 25),
+                updated_at_unix: 990,
+            },
+            QuotaBucket {
+                bucket_id: "3p-5h".to_owned(),
+                group_name: "3P".to_owned(),
+                remaining_fraction: 0.0,
+                reset_at_unix: Some(1_000 + 180),
+                updated_at_unix: 995,
+            },
+        ];
+        let lines = format_quota_bucket_lines(&buckets, 1_000);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("gemini-weekly"));
+        assert!(lines[0].contains("86.0%"));
+        assert!(lines[0].contains("resets in 1d1h"));
+        assert!(lines[1].contains("3p-5h"));
+        assert!(lines[1].contains("░░░░░░░░░░░░░░"));
+        assert!(lines[1].contains("0.0%"));
+        assert!(lines[1].contains("resets in 3m"));
+
+        let usage = UsageTotals {
+            requests: 3,
+            input_tokens: 12_500,
+            output_tokens: 450,
+            last_used_unix: Some(940),
+            ..Default::default()
+        };
+        let meta = format_account_meta_line(&usage, "proj-x", 1_600, &buckets, 1_000);
+        assert!(meta.contains("reqs=3 in=12.5k cache=0 out=450 think=0"));
+        assert!(meta.contains("used 1m ago"));
+        assert!(meta.contains("project=proj-x"));
+        assert!(meta.contains("token expires in 10m"));
+        assert!(meta.contains("probed 5s ago"));
+    }
+
+    #[test]
+    fn verification_required_excludes_from_routing_until_cleared() {
+        let mut store = AccountStore::new(
+            PathBuf::from("/tmp/unused.json"),
+            vec![
+                dummy_account("verify@example.com"),
+                dummy_account("ready@example.com"),
+            ],
+        );
+        let empty = HashSet::new();
+
+        store
+            .disable_account(
+                "verify@example.com",
+                DisableKind::VerificationRequired,
+                Duration::ZERO,
+                "verify in browser: https://accounts.google.com/v3/signin/continue?plt=xyz"
+                    .to_owned(),
+                1_000,
+            )
+            .unwrap();
+
+        assert_eq!(
+            store
+                .select_fill_first(None, &empty, 1_000_000)
+                .unwrap()
+                .email,
+            "ready@example.com"
+        );
+        assert_eq!(
+            store.accounts()[0].status_summary_at(1_000_000),
+            "NEEDS_VERIFICATION (verify in browser: https://accounts.google.com/v3/signin/continue?plt=xyz)"
+        );
+
+        assert!(store.clear_verification_required("verify@example.com"));
+        assert_eq!(
+            store
+                .select_fill_first(None, &empty, 1_000_000)
+                .unwrap()
+                .email,
+            "verify@example.com"
+        );
+    }
+
+    #[test]
+    fn quota_reset_clears_group_and_stale_model_cooldowns() {
+        let mut store = AccountStore::new(
+            PathBuf::from("/tmp/unused.json"),
+            vec![
+                dummy_account("a@example.com"),
+                dummy_account("b@example.com"),
+            ],
+        );
+        let empty = HashSet::new();
+
+        // Exhaust gemini group and also record a per-model cooldown and an unrelated 3p cooldown.
+        store.update_quota_buckets(
+            "a@example.com",
+            vec![
+                QuotaBucket {
+                    bucket_id: "gemini-weekly".to_owned(),
+                    group_name: "Gemini Models".to_owned(),
+                    remaining_fraction: 0.0,
+                    reset_at_unix: Some(500_000),
+                    updated_at_unix: 1_000,
+                },
+                QuotaBucket {
+                    bucket_id: "gemini-5h".to_owned(),
+                    group_name: "Gemini Models".to_owned(),
+                    remaining_fraction: 0.0,
+                    reset_at_unix: Some(18_000),
+                    updated_at_unix: 1_000,
+                },
+            ],
+            1_000,
+        );
+        store.mark_model_cooldown(
+            "a@example.com",
+            "gemini-4-carbon-high",
+            Duration::from_secs(10_000),
+            "429".to_owned(),
+            1_000,
+        );
+        store.mark_group_cooldown(
+            "a@example.com",
+            "3p",
+            Duration::from_secs(10_000),
+            "3p exhausted".to_owned(),
+            1_000,
+        );
+
+        assert_eq!(
+            store
+                .select_fill_first(Some("gemini-4-carbon-high"), &empty, 2_000)
+                .unwrap()
+                .email,
+            "b@example.com"
+        );
+
+        // Partial recovery (weekly 100%, 5h still 0%) must keep gemini group cooled down.
+        store.update_quota_buckets(
+            "a@example.com",
+            vec![
+                QuotaBucket {
+                    bucket_id: "gemini-weekly".to_owned(),
+                    group_name: "Gemini Models".to_owned(),
+                    remaining_fraction: 1.0,
+                    reset_at_unix: Some(600_000),
+                    updated_at_unix: 2_000,
+                },
+                QuotaBucket {
+                    bucket_id: "gemini-5h".to_owned(),
+                    group_name: "Gemini Models".to_owned(),
+                    remaining_fraction: 0.0,
+                    reset_at_unix: Some(18_000),
+                    updated_at_unix: 2_000,
+                },
+            ],
+            2_000,
+        );
+        assert_eq!(
+            store
+                .select_fill_first(Some("gemini-4-carbon-high"), &empty, 2_000)
+                .unwrap()
+                .email,
+            "b@example.com"
+        );
+
+        // Full gemini reset (all gemini buckets > 0%) clears gemini group + stale gemini model cooldown,
+        // while leaving unrelated 3p group cooldown intact.
+        store.update_quota_buckets(
+            "a@example.com",
+            vec![
+                QuotaBucket {
+                    bucket_id: "gemini-weekly".to_owned(),
+                    group_name: "Gemini Models".to_owned(),
+                    remaining_fraction: 1.0,
+                    reset_at_unix: Some(600_000),
+                    updated_at_unix: 2_500,
+                },
+                QuotaBucket {
+                    bucket_id: "gemini-5h".to_owned(),
+                    group_name: "Gemini Models".to_owned(),
+                    remaining_fraction: 1.0,
+                    reset_at_unix: Some(20_000),
+                    updated_at_unix: 2_500,
+                },
+            ],
+            2_500,
+        );
+        assert_eq!(
+            store
+                .select_fill_first(Some("gemini-4-carbon-high"), &empty, 2_500)
+                .unwrap()
+                .email,
+            "a@example.com"
+        );
+        assert_eq!(
+            store
+                .select_fill_first(Some("claude-4-5-sonnet"), &empty, 2_500)
+                .unwrap()
+                .email,
+            "b@example.com"
+        );
+    }
+
+    #[test]
+    fn auto_refresh_config_parsing_and_five_hour_window_state_machine() {
+        assert_eq!(
+            AutoRefreshConfig::parse_groups_spec("gemini").unwrap(),
+            vec!["gemini".to_owned()]
+        );
+        assert_eq!(
+            AutoRefreshConfig::parse_groups_spec("all").unwrap(),
+            vec!["gemini".to_owned(), "3p".to_owned()]
+        );
+        assert_eq!(
+            AutoRefreshConfig::parse_groups_spec("3p, gemini, 3p").unwrap(),
+            vec!["gemini".to_owned(), "3p".to_owned()]
+        );
+        assert!(AutoRefreshConfig::parse_groups_spec("unknown").is_err());
+        assert!(AutoRefreshConfig::parse_groups_spec("").is_err());
+
+        let now = 100_000u64;
+        let mut store = AccountStore::new(
+            PathBuf::from("/tmp/unused.json"),
+            vec![
+                dummy_account("idle@example.com"),
+                dummy_account("ticking@example.com"),
+                dummy_account("banned@example.com"),
+                dummy_account("weekly_empty@example.com"),
+            ],
+        );
+
+        // Idle untouched 100% bucket with rolling +5h reset -> NeedsRefresh (no precheck needed when fresh).
+        store.update_quota_buckets(
+            "idle@example.com",
+            vec![
+                QuotaBucket {
+                    bucket_id: "gemini-weekly".to_owned(),
+                    group_name: "Gemini Models".to_owned(),
+                    remaining_fraction: 1.0,
+                    reset_at_unix: Some(now + 604_800),
+                    updated_at_unix: now,
+                },
+                QuotaBucket {
+                    bucket_id: "gemini-5h".to_owned(),
+                    group_name: "Gemini Models".to_owned(),
+                    remaining_fraction: 1.0,
+                    reset_at_unix: Some(now + FIVE_HOUR_WINDOW_SECS),
+                    updated_at_unix: now,
+                },
+            ],
+            now,
+        );
+        assert_eq!(
+            store.accounts()[0].five_hour_window_state("gemini", DEFAULT_GEMINI_WARMUP_MODEL, now),
+            FiveHourWindowState::NeedsRefresh {
+                needs_quota_precheck: false
+            }
+        );
+
+        // Active ticking bucket (< 100% and reset in future) -> Active.
+        store.update_quota_buckets(
+            "ticking@example.com",
+            vec![QuotaBucket {
+                bucket_id: "gemini-5h".to_owned(),
+                group_name: "Gemini Models".to_owned(),
+                remaining_fraction: 0.42,
+                reset_at_unix: Some(now + 12_000),
+                updated_at_unix: now,
+            }],
+            now,
+        );
+        assert_eq!(
+            store.accounts()[1].five_hour_window_state("gemini", DEFAULT_GEMINI_WARMUP_MODEL, now),
+            FiveHourWindowState::Active {
+                reset_at_unix: now + 12_000
+            }
+        );
+
+        // Banned account -> Ineligible.
+        store
+            .disable_account(
+                "banned@example.com",
+                DisableKind::Banned,
+                Duration::ZERO,
+                "ToS".to_owned(),
+                now,
+            )
+            .unwrap();
+        assert_eq!(
+            store.accounts()[2].five_hour_window_state("gemini", DEFAULT_GEMINI_WARMUP_MODEL, now),
+            FiveHourWindowState::Ineligible
+        );
+
+        // Weekly bucket exhausted -> Ineligible even if 5h bucket is 100%.
+        store.update_quota_buckets(
+            "weekly_empty@example.com",
+            vec![
+                QuotaBucket {
+                    bucket_id: "gemini-weekly".to_owned(),
+                    group_name: "Gemini Models".to_owned(),
+                    remaining_fraction: 0.0,
+                    reset_at_unix: Some(now + 200_000),
+                    updated_at_unix: now,
+                },
+                QuotaBucket {
+                    bucket_id: "gemini-5h".to_owned(),
+                    group_name: "Gemini Models".to_owned(),
+                    remaining_fraction: 1.0,
+                    reset_at_unix: Some(now + FIVE_HOUR_WINDOW_SECS),
+                    updated_at_unix: now,
+                },
+            ],
+            now,
+        );
+        assert_eq!(
+            store.accounts()[3].five_hour_window_state("gemini", DEFAULT_GEMINI_WARMUP_MODEL, now),
+            FiveHourWindowState::Ineligible
+        );
+
+        // Starting the 5h window on idle@example.com keeps it Active across an immediate /usage check
+        // even if upstream rounds remaining_fraction to 1.0.
+        store.mark_five_hour_window_started("idle@example.com", "gemini", now);
+        store.update_quota_buckets(
+            "idle@example.com",
+            vec![QuotaBucket {
+                bucket_id: "gemini-5h".to_owned(),
+                group_name: "Gemini Models".to_owned(),
+                remaining_fraction: 1.0,
+                reset_at_unix: Some(now + FIVE_HOUR_WINDOW_SECS),
+                updated_at_unix: now + 2,
+            }],
+            now + 2,
+        );
+        assert_eq!(
+            store.accounts()[0].five_hour_window_state(
+                "gemini",
+                DEFAULT_GEMINI_WARMUP_MODEL,
+                now + 5
+            ),
+            FiveHourWindowState::Active {
+                reset_at_unix: now + FIVE_HOUR_WINDOW_SECS
+            }
+        );
+
+        // Once the 5h window expires, it transitions back to NeedsRefresh (with precheck).
+        assert_eq!(
+            store.accounts()[0].five_hour_window_state(
+                "gemini",
+                DEFAULT_GEMINI_WARMUP_MODEL,
+                now + FIVE_HOUR_WINDOW_SECS + 1
+            ),
+            FiveHourWindowState::NeedsRefresh {
+                needs_quota_precheck: true
+            }
+        );
+
+        // Real-request activity on an already-ticking account must NOT extend its known reset time.
+        assert!(!store.note_five_hour_activity("ticking@example.com", "gemini", now + 500));
+        assert_eq!(
+            store.accounts()[1].five_hour_window_until.get("gemini"),
+            Some(&(now + 12_000))
+        );
+    }
+}

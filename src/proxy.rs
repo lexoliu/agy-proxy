@@ -1,0 +1,1965 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use bytes::Bytes;
+use futures::{StreamExt, stream};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio::sync::{Mutex, RwLock, watch};
+
+use crate::config::RuntimeConfig;
+use crate::detector::{
+    ContextProfile, ContextWatermarkCache, QuotaScope, RequestInspection, SseEventScanner,
+    StreamVerdict, evaluate_chunk_json, extract_candidate_text, extract_quota_buckets_from_summary,
+    extract_usage_delta, finalize_eof_verdict, inspect_request, is_account_disabled_http_error,
+    is_account_verification_http_error, is_quota_http_error, parse_quota_cooldown,
+};
+use crate::error::ProxyError;
+use crate::oauth::refresh_access_token;
+use crate::probe::{
+    AccountWarmupReport, ProbeVerdict, WarmupVerdict, probe_and_update_account,
+    refresh_all_quotas_via_agy, warmup_account_five_hour_window,
+};
+use crate::replay::{
+    extract_project_from_load_code_assist, extract_verification_required_from_load_code_assist,
+    filter_request_headers, filter_response_headers, prepare_body_for_account,
+};
+use crate::store::{
+    AccountRecord, AccountSnapshot, AccountStore, AutoRefreshConfig, DisableKind,
+    FiveHourWindowState, QuotaBucket, UsageDelta, UsageTotals, model_quota_group, now_unix,
+};
+
+const MAX_INCOMING_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// In-memory retry backoff (10 minutes) after a transient warmup error so requests do not spin-retry.
+const AUTO_REFRESH_ERROR_BACKOFF_SECS: u64 = 600;
+
+/// Requested shutdown action for `agy-proxy serve`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownMode {
+    Stop,
+    Restart,
+}
+
+/// Process-level request tracking and graceful shutdown/restart coordination.
+#[derive(Clone)]
+pub struct ControlHandles {
+    pub active_requests: Arc<AtomicUsize>,
+    pub draining: Arc<AtomicBool>,
+    pub handoff_skip_save: Arc<AtomicBool>,
+    shutdown_tx: watch::Sender<Option<ShutdownMode>>,
+}
+
+impl Default for ControlHandles {
+    fn default() -> Self {
+        Self::new().0
+    }
+}
+
+impl ControlHandles {
+    pub fn new() -> (Self, watch::Receiver<Option<ShutdownMode>>) {
+        let (shutdown_tx, rx) = watch::channel(None);
+        (
+            Self {
+                active_requests: Arc::new(AtomicUsize::new(0)),
+                draining: Arc::new(AtomicBool::new(false)),
+                handoff_skip_save: Arc::new(AtomicBool::new(false)),
+                shutdown_tx,
+            },
+            rx,
+        )
+    }
+
+    pub fn request_shutdown(&self, mode: ShutdownMode) {
+        self.draining.store(true, Ordering::SeqCst);
+        if mode == ShutdownMode::Restart {
+            self.handoff_skip_save.store(true, Ordering::SeqCst);
+        }
+        let _ = self.shutdown_tx.send(Some(mode));
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Relaxed)
+    }
+
+    pub fn skips_disk_save(&self) -> bool {
+        self.handoff_skip_save.load(Ordering::Relaxed)
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.active_requests.load(Ordering::Relaxed)
+    }
+}
+
+struct ActiveRequestGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl ActiveRequestGuard {
+    fn acquire(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self { counter }
+    }
+}
+
+impl Drop for ActiveRequestGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Shared state passed to Axum request handlers.
+#[derive(Clone)]
+pub struct AppState {
+    pub store: Arc<RwLock<AccountStore>>,
+    pub watermarks: Arc<RwLock<ContextWatermarkCache>>,
+    pub refresh_lock: Arc<Mutex<()>>,
+    pub auto_refresh_lock: Arc<Mutex<()>>,
+    pub auto_refresh_backoff: Arc<RwLock<HashMap<(String, String), u64>>>,
+    pub http: reqwest::Client,
+    pub config: RuntimeConfig,
+    pub control: ControlHandles,
+}
+
+#[derive(Debug, Deserialize)]
+struct EnableQuery {
+    #[serde(default = "default_enable_clear_cooldowns")]
+    clear_cooldowns: bool,
+}
+
+fn default_enable_clear_cooldowns() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+struct DisableBody {
+    #[serde(default = "default_disable_secs")]
+    seconds: u64,
+    #[serde(default = "default_disable_reason")]
+    reason: String,
+}
+
+fn default_disable_secs() -> u64 {
+    21_600
+}
+
+fn default_disable_reason() -> String {
+    "manually disabled".to_owned()
+}
+
+#[derive(Debug, Serialize)]
+struct AccountStatusItem {
+    index: usize,
+    email: String,
+    label: Option<String>,
+    project_id: String,
+    expires_at_unix: u64,
+    status: String,
+    usage_line: String,
+    quota_line: String,
+    disabled_kind: Option<DisableKind>,
+    disabled_until_unix: Option<u64>,
+    disabled_reason: Option<String>,
+    usage: UsageTotals,
+    quota_buckets: Vec<QuotaBucket>,
+}
+
+/// Builds the Axum router with proxy control routes and catch-all upstream passthrough.
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
+        .route("/_proxy/status", get(handle_status))
+        .route("/_proxy/restart", post(handle_restart))
+        .route(
+            "/_proxy/auto-refresh",
+            get(handle_get_auto_refresh).post(handle_set_auto_refresh),
+        )
+        .route(
+            "/_proxy/auto-refresh/now",
+            post(handle_run_auto_refresh_now),
+        )
+        .route("/_proxy/accounts/refresh", post(handle_refresh_quotas))
+        .route("/_proxy/accounts/upsert", post(handle_upsert_account))
+        .route("/_proxy/accounts/{target}/enable", post(handle_enable))
+        .route("/_proxy/accounts/{target}/disable", post(handle_disable))
+        .route("/_proxy/accounts/{target}/promote", post(handle_promote))
+        .route("/_proxy/accounts/{target}/remove", post(handle_remove))
+        .route("/_proxy/accounts/{target}/test", post(handle_test_account))
+        .fallback(handle_passthrough)
+        .with_state(state)
+}
+
+#[derive(Debug, Deserialize)]
+struct AutoRefreshUpdateBody {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    groups: Option<Vec<String>>,
+    #[serde(default)]
+    gemini_model: Option<String>,
+    #[serde(default)]
+    third_party_model: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct AutoRefreshAccountWindow {
+    index: usize,
+    email: String,
+    group: String,
+    model: String,
+    window: FiveHourWindowState,
+}
+
+async fn build_auto_refresh_status_json(state: &AppState) -> serde_json::Value {
+    let now = now_unix();
+    let store = state.store.read().await;
+    let cfg = store.auto_refresh().clone();
+    let mut windows = Vec::new();
+    for (index, acc) in store.accounts().iter().enumerate() {
+        for group in &cfg.groups {
+            if let Some(model) = cfg.model_for_group(group) {
+                windows.push(AutoRefreshAccountWindow {
+                    index,
+                    email: acc.email.clone(),
+                    group: group.clone(),
+                    model: model.to_owned(),
+                    window: acc.five_hour_window_state(group, model, now),
+                });
+            }
+        }
+    }
+    json!({
+        "ok": true,
+        "config": cfg,
+        "windows": windows,
+        "state_path": store.path().display().to_string(),
+    })
+}
+
+async fn handle_get_auto_refresh(State(state): State<AppState>) -> impl IntoResponse {
+    axum::Json(build_auto_refresh_status_json(&state).await)
+}
+
+async fn handle_set_auto_refresh(
+    State(state): State<AppState>,
+    axum::Json(body): axum::Json<AutoRefreshUpdateBody>,
+) -> Result<impl IntoResponse, ProxyError> {
+    let updated = {
+        let mut store = state.store.write().await;
+        let cfg = store.update_auto_refresh(
+            body.enabled,
+            body.groups,
+            body.gemini_model,
+            body.third_party_model,
+        )?;
+        save_store_if_owning(&state, &store).await;
+        cfg
+    };
+    tracing::info!(
+        enabled = updated.enabled,
+        groups = ?updated.groups,
+        gemini_model = %updated.gemini_model,
+        third_party_model = %updated.third_party_model,
+        "updated 5h auto-refresh settings via control API"
+    );
+    Ok(axum::Json(build_auto_refresh_status_json(&state).await))
+}
+
+async fn handle_run_auto_refresh_now(
+    State(state): State<AppState>,
+    body: Option<axum::Json<AutoRefreshUpdateBody>>,
+) -> Result<impl IntoResponse, ProxyError> {
+    let effective_cfg = {
+        let store = state.store.read().await;
+        let mut cfg = store.auto_refresh().clone();
+        if let Some(axum::Json(ov)) = body {
+            if let Some(groups) = ov.groups {
+                cfg.groups = AutoRefreshConfig::normalize_groups(&groups)?;
+            }
+            if let Some(m) = ov.gemini_model {
+                let trimmed = m.trim();
+                if trimmed.is_empty() {
+                    return Err(ProxyError::InvalidHttp(
+                        "gemini_model must not be empty".to_owned(),
+                    ));
+                }
+                cfg.gemini_model = trimmed.to_owned();
+            }
+            if let Some(m) = ov.third_party_model {
+                let trimmed = m.trim();
+                if trimmed.is_empty() {
+                    return Err(ProxyError::InvalidHttp(
+                        "third_party_model must not be empty".to_owned(),
+                    ));
+                }
+                cfg.third_party_model = trimmed.to_owned();
+            }
+        }
+        cfg
+    };
+
+    let results = run_auto_refresh_sweep(&state, Some(effective_cfg.clone()), false).await;
+    Ok(axum::Json(json!({
+        "ok": true,
+        "config": effective_cfg,
+        "results": results,
+    })))
+}
+
+/// Executes one serialized 5-hour warmup pass over currently idle eligible accounts.
+pub async fn run_auto_refresh_sweep(
+    state: &AppState,
+    config_override: Option<AutoRefreshConfig>,
+    respect_backoff: bool,
+) -> Vec<AccountWarmupReport> {
+    let _permit = state.auto_refresh_lock.lock().await;
+    run_auto_refresh_sweep_locked(state, config_override, respect_backoff).await
+}
+
+async fn run_auto_refresh_sweep_locked(
+    state: &AppState,
+    config_override: Option<AutoRefreshConfig>,
+    respect_backoff: bool,
+) -> Vec<AccountWarmupReport> {
+    if state.control.is_draining() {
+        return Vec::new();
+    }
+    let now = now_unix();
+    let candidates = {
+        let store = state.store.read().await;
+        let cfg = config_override
+            .as_ref()
+            .unwrap_or_else(|| store.auto_refresh());
+        let all = store.auto_refresh_candidates(cfg, now);
+        if !respect_backoff {
+            all
+        } else {
+            let backoff = state.auto_refresh_backoff.read().await;
+            all.into_iter()
+                .filter(|c| {
+                    backoff
+                        .get(&(c.email.clone(), c.group.clone()))
+                        .is_none_or(|&until| until <= now)
+                })
+                .collect()
+        }
+    };
+
+    let mut reports = Vec::with_capacity(candidates.len());
+    for (idx, cand) in candidates.into_iter().enumerate() {
+        if state.control.is_draining() {
+            break;
+        }
+        if idx > 0 {
+            sleep_jitter(state.config.auto_refresh_jitter).await;
+            if state.control.is_draining() {
+                break;
+            }
+        }
+        let report = warmup_account_five_hour_window(
+            Arc::clone(&state.store),
+            Arc::clone(&state.refresh_lock),
+            state.http.clone(),
+            &state.config,
+            &cand.email,
+            &cand.group,
+            &cand.model,
+            cand.needs_quota_precheck,
+            !state.control.skips_disk_save(),
+        )
+        .await;
+
+        let key = (cand.email, cand.group);
+        match report.verdict {
+            WarmupVerdict::UpstreamError => {
+                state.auto_refresh_backoff.write().await.insert(
+                    key,
+                    now_unix().saturating_add(AUTO_REFRESH_ERROR_BACKOFF_SECS),
+                );
+            }
+            WarmupVerdict::Started | WarmupVerdict::AlreadyActive => {
+                state.auto_refresh_backoff.write().await.remove(&key);
+            }
+            WarmupVerdict::SkippedIneligible
+            | WarmupVerdict::QuotaLimited
+            | WarmupVerdict::Banned
+            | WarmupVerdict::VerificationRequired => {}
+        }
+        reports.push(report);
+    }
+    reports
+}
+
+async fn trigger_auto_refresh_after_real_request(
+    state: &AppState,
+    served_email: &str,
+    model: Option<&str>,
+) {
+    let now = now_unix();
+    let should_spawn = {
+        let mut store = state.store.write().await;
+        let changed = model.is_some_and(|m| {
+            store.note_five_hour_activity(served_email, model_quota_group(m), now)
+        });
+        if changed {
+            save_store_if_owning(state, &store).await;
+        }
+        let cfg = store.auto_refresh();
+        if !cfg.enabled {
+            false
+        } else {
+            let backoff = state.auto_refresh_backoff.read().await;
+            store
+                .auto_refresh_candidates(cfg, now)
+                .into_iter()
+                .any(|c| {
+                    backoff
+                        .get(&(c.email, c.group))
+                        .is_none_or(|&until| until <= now)
+                })
+        }
+    };
+    if !should_spawn || state.control.is_draining() {
+        return;
+    }
+    let Ok(permit) = state.auto_refresh_lock.clone().try_lock_owned() else {
+        return;
+    };
+    let bg_state = state.clone();
+    tokio::spawn(async move {
+        let _permit = permit;
+        sleep_jitter(bg_state.config.auto_refresh_jitter).await;
+        let reports = run_auto_refresh_sweep_locked(&bg_state, None, true).await;
+        for r in &reports {
+            tracing::info!(
+                account = %r.email,
+                group = %r.group,
+                model = %r.model,
+                verdict = ?r.verdict,
+                latency_ms = r.latency_ms,
+                detail = %r.detail,
+                "5h auto-refresh completed"
+            );
+        }
+    });
+}
+
+#[derive(Debug, Deserialize)]
+struct TestAccountBody {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    quick: bool,
+}
+
+async fn handle_test_account(
+    State(state): State<AppState>,
+    Path(target): Path<String>,
+    body: Option<axum::Json<TestAccountBody>>,
+) -> Result<impl IntoResponse, ProxyError> {
+    let params = body.map(|b| b.0).unwrap_or(TestAccountBody {
+        model: None,
+        quick: false,
+    });
+    let report = probe_and_update_account(
+        Arc::clone(&state.store),
+        Arc::clone(&state.refresh_lock),
+        state.http.clone(),
+        &state.config,
+        &target,
+        params.model.as_deref(),
+        params.quick,
+        !state.control.skips_disk_save(),
+    )
+    .await?;
+    Ok(axum::Json(report))
+}
+
+/// Probes any expired `ContextLoss` accounts in `PENDING_RECOVERY_TEST` before restoring eligibility.
+pub async fn run_recovery_verifier_once(state: &AppState) {
+    if state.control.is_draining() {
+        return;
+    }
+    let now = now_unix();
+    let pending = {
+        let mut store = state.store.write().await;
+        let list = store.accounts_pending_recovery_at(now);
+        if !list.is_empty() && !state.control.skips_disk_save() {
+            let _ = store.save().await;
+        }
+        list
+    };
+    for snap in pending {
+        if state.control.is_draining() {
+            break;
+        }
+        tracing::info!(account = %snap.email, "running recovery verification probe for expired anomaly account");
+        match probe_and_update_account(
+            Arc::clone(&state.store),
+            Arc::clone(&state.refresh_lock),
+            state.http.clone(),
+            &state.config,
+            &snap.email,
+            None,
+            false,
+            !state.control.skips_disk_save(),
+        )
+        .await
+        {
+            Ok(report) => {
+                if report.healthy {
+                    tracing::info!(
+                        account = %report.email,
+                        observed = ?report.observed_prompt_tokens,
+                        latency_ms = report.latency_ms,
+                        "recovery probe passed; account restored to READY"
+                    );
+                } else if report.verdict == ProbeVerdict::QuotaLimited {
+                    tracing::info!(account = %report.email, detail = %report.detail, "recovery probe hit 429; keeping PENDING_RECOVERY_TEST");
+                } else {
+                    tracing::warn!(
+                        account = %report.email,
+                        verdict = ?report.verdict,
+                        detail = %report.detail,
+                        "recovery probe failed; keeping account excluded"
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::warn!(account = %snap.email, %err, "recovery probe transport error; keeping PENDING_RECOVERY_TEST");
+            }
+        }
+    }
+}
+
+async fn build_status_json(state: &AppState, refresh_warnings: Vec<String>) -> serde_json::Value {
+    let now = now_unix();
+    let store = state.store.read().await;
+    let items: Vec<AccountStatusItem> = store
+        .accounts()
+        .iter()
+        .enumerate()
+        .map(|(index, acc)| AccountStatusItem {
+            index,
+            email: acc.email.clone(),
+            label: acc.label.clone(),
+            project_id: acc.project_id.clone(),
+            expires_at_unix: acc.expires_at_unix,
+            status: acc.status_summary_at(now),
+            usage_line: acc.usage_line_at(now),
+            quota_line: acc.quota_line_at(now),
+            disabled_kind: acc.disabled_kind,
+            disabled_until_unix: acc.disabled_until_unix,
+            disabled_reason: acc.disabled_reason.clone(),
+            usage: acc.usage.clone(),
+            quota_buckets: acc.quota_buckets.clone(),
+        })
+        .collect();
+    json!({
+        "pid": std::process::id(),
+        "draining": state.control.is_draining(),
+        "active_requests": state.control.active_count(),
+        "active_model": store.active_model(),
+        "auto_refresh": store.auto_refresh(),
+        "refresh_warnings": refresh_warnings,
+        "accounts": items
+    })
+}
+
+async fn handle_status(State(state): State<AppState>) -> impl IntoResponse {
+    axum::Json(build_status_json(&state, Vec::new()).await)
+}
+
+async fn handle_refresh_quotas(State(state): State<AppState>) -> impl IntoResponse {
+    let warnings = refresh_all_quotas_via_agy(
+        Arc::clone(&state.store),
+        Arc::clone(&state.refresh_lock),
+        state.http.clone(),
+        &state.config,
+        !state.control.skips_disk_save(),
+    )
+    .await;
+    axum::Json(build_status_json(&state, warnings).await)
+}
+
+async fn handle_restart(State(state): State<AppState>) -> Result<impl IntoResponse, ProxyError> {
+    if state.control.is_draining() {
+        return Ok(axum::Json(json!({
+            "ok": true,
+            "old_pid": std::process::id(),
+            "draining": true,
+            "draining_requests": state.control.active_count(),
+        })));
+    }
+    {
+        let store = state.store.read().await;
+        store.save().await?;
+    }
+    let draining_requests = state.control.active_count();
+    let old_pid = std::process::id();
+    let control = state.control.clone();
+    // Flush the HTTP response before dropping the listening socket and spawning replacement.
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        control.request_shutdown(ShutdownMode::Restart);
+    });
+    tracing::info!(
+        old_pid,
+        draining_requests,
+        "graceful restart requested via /_proxy/restart"
+    );
+    Ok(axum::Json(json!({
+        "ok": true,
+        "old_pid": old_pid,
+        "draining": true,
+        "draining_requests": draining_requests,
+    })))
+}
+
+async fn handle_enable(
+    State(state): State<AppState>,
+    Path(target): Path<String>,
+    Query(q): Query<EnableQuery>,
+) -> Result<impl IntoResponse, ProxyError> {
+    let mut store = state.store.write().await;
+    let email = store.enable_account(&target, q.clear_cooldowns)?;
+    store.save().await?;
+    tracing::info!(%email, clear_cooldowns = q.clear_cooldowns, "re-enabled account via control API");
+    Ok(axum::Json(json!({ "ok": true, "email": email })))
+}
+
+async fn handle_disable(
+    State(state): State<AppState>,
+    Path(target): Path<String>,
+    axum::Json(body): axum::Json<DisableBody>,
+) -> Result<impl IntoResponse, ProxyError> {
+    let mut store = state.store.write().await;
+    let email = store.disable_account(
+        &target,
+        DisableKind::Manual,
+        Duration::from_secs(body.seconds),
+        body.reason.clone(),
+        now_unix(),
+    )?;
+    store.save().await?;
+    tracing::warn!(%email, seconds = body.seconds, reason = %body.reason, "disabled account via control API");
+    Ok(axum::Json(json!({ "ok": true, "email": email })))
+}
+
+async fn handle_upsert_account(
+    State(state): State<AppState>,
+    axum::Json(record): axum::Json<AccountRecord>,
+) -> Result<impl IntoResponse, ProxyError> {
+    let email = record.email.clone();
+    let project_id = record.project_id.clone();
+    let mut store = state.store.write().await;
+    let index = store.upsert_account(record);
+    if !state.control.skips_disk_save() {
+        store.save().await?;
+    }
+    let state_path = store.path().display().to_string();
+    tracing::info!(index, %email, %project_id, "upserted account via control API");
+    Ok(axum::Json(json!({
+        "ok": true,
+        "index": index,
+        "email": email,
+        "project_id": project_id,
+        "state_path": state_path,
+    })))
+}
+
+async fn handle_promote(
+    State(state): State<AppState>,
+    Path(target): Path<String>,
+) -> Result<impl IntoResponse, ProxyError> {
+    let mut store = state.store.write().await;
+    let email = store.promote_account(&target)?;
+    if !state.control.skips_disk_save() {
+        store.save().await?;
+    }
+    let state_path = store.path().display().to_string();
+    tracing::info!(%email, "promoted account to priority [0] via control API");
+    Ok(axum::Json(json!({
+        "ok": true,
+        "email": email,
+        "state_path": state_path,
+    })))
+}
+
+async fn handle_remove(
+    State(state): State<AppState>,
+    Path(target): Path<String>,
+) -> Result<impl IntoResponse, ProxyError> {
+    let mut store = state.store.write().await;
+    let email = store.remove_account(&target)?;
+    if !state.control.skips_disk_save() {
+        store.save().await?;
+    }
+    let state_path = store.path().display().to_string();
+    tracing::info!(%email, "removed account via control API");
+    Ok(axum::Json(json!({
+        "ok": true,
+        "email": email,
+        "state_path": state_path,
+    })))
+}
+
+struct PassthroughCtx {
+    state: AppState,
+    req_guard: Arc<ActiveRequestGuard>,
+    method: axum::http::Method,
+    path_and_query: String,
+    req_headers: HeaderMap,
+    raw_body: Bytes,
+    inspection: RequestInspection,
+    excluded: HashSet<String>,
+    refreshed_on_401: HashSet<String>,
+    same_account_429_counts: HashMap<String, u32>,
+    outage_started: Option<tokio::time::Instant>,
+    network_attempts: u32,
+}
+
+enum RetryAction {
+    Sleep(Duration),
+    UpgradeSse { first_wait: Duration },
+}
+
+enum PassthroughOutcome {
+    Respond(Response),
+    UpgradeSse { first_wait: Duration },
+}
+
+impl PassthroughCtx {
+    fn clear_outage(&mut self) {
+        self.outage_started = None;
+        self.network_attempts = 0;
+    }
+
+    fn decide_network_retry(
+        &mut self,
+        reason: &str,
+        is_sse_req: bool,
+        in_sse_keepalive: bool,
+    ) -> Option<RetryAction> {
+        let max_budget = self.state.config.network_retry_max;
+        if max_budget.is_zero() {
+            return None;
+        }
+        // Non-SSE HTTP requests must never stall before response headers (which causes `agy`
+        // to fail with a fatal client timeout); allow at most one fast 1s retry, then return
+        // an immediate retryable 503 (`Retry-After: 15` + `google.rpc.RetryInfo`).
+        if !is_sse_req && self.network_attempts >= 1 {
+            return None;
+        }
+        let now_inst = tokio::time::Instant::now();
+        let started = *self.outage_started.get_or_insert(now_inst);
+        let elapsed = now_inst.saturating_duration_since(started);
+        if elapsed >= max_budget {
+            return None;
+        }
+        let remaining = max_budget.saturating_sub(elapsed);
+        let base_interval = self
+            .state
+            .config
+            .network_retry_interval
+            .max(Duration::from_millis(20));
+        let step = if is_sse_req {
+            base_interval.min(remaining)
+        } else {
+            base_interval.min(Duration::from_secs(1)).min(remaining)
+        };
+        self.network_attempts = self.network_attempts.saturating_add(1);
+        tracing::warn!(
+            attempt = self.network_attempts,
+            wait_ms = step.as_millis(),
+            remaining_secs = remaining.as_secs(),
+            path = %self.path_and_query,
+            %reason,
+            "network/gateway outage detected; polling fixed interval until connectivity returns"
+        );
+        if is_sse_req && !in_sse_keepalive {
+            Some(RetryAction::UpgradeSse { first_wait: step })
+        } else {
+            Some(RetryAction::Sleep(step))
+        }
+    }
+}
+
+async fn handle_passthrough(
+    State(state): State<AppState>,
+    req: Request,
+) -> Result<Response, ProxyError> {
+    let req_guard = Arc::new(ActiveRequestGuard::acquire(
+        state.control.active_requests.clone(),
+    ));
+    let method = req.method().clone();
+    let path_and_query = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str().to_owned())
+        .unwrap_or_else(|| "/".to_owned());
+    if path_and_query == "/_proxy" || path_and_query.starts_with("/_proxy/") {
+        return Ok((StatusCode::NOT_FOUND, "unknown /_proxy control route").into_response());
+    }
+    let req_headers = req.headers().clone();
+    let raw_body = axum::body::to_bytes(req.into_body(), MAX_INCOMING_BODY_BYTES)
+        .await
+        .map_err(|e| ProxyError::InvalidHttp(format!("failed reading request body: {e}")))?;
+
+    let mut inspection = inspect_request(
+        &path_and_query,
+        &raw_body,
+        state.config.context_guard_min_history_bytes,
+    );
+    if let Some(ref mut prof) = inspection.context_profile {
+        state.watermarks.read().await.apply_to_profile(prof);
+    }
+
+    if inspection.is_generation
+        && let Some(ref model) = inspection.model
+    {
+        let mut store = state.store.write().await;
+        if store.note_active_model(model, inspection.is_streaming_generation)
+            && !state.control.skips_disk_save()
+        {
+            let _ = store.save().await;
+        }
+    }
+
+    let mut ctx = PassthroughCtx {
+        state,
+        req_guard,
+        method,
+        path_and_query,
+        req_headers,
+        raw_body,
+        inspection,
+        excluded: HashSet::new(),
+        refreshed_on_401: HashSet::new(),
+        same_account_429_counts: HashMap::new(),
+        outage_started: None,
+        network_attempts: 0,
+    };
+
+    match execute_passthrough_loop(&mut ctx, false).await? {
+        PassthroughOutcome::Respond(resp) => Ok(resp),
+        PassthroughOutcome::UpgradeSse { first_wait } => {
+            Ok(spawn_sse_keepalive_recovery(ctx, first_wait))
+        }
+    }
+}
+
+fn spawn_sse_keepalive_recovery(mut ctx: PassthroughCtx, first_wait: Duration) -> Response {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
+    let _ = tx.try_send(Ok(Bytes::from_static(b": keepalive\n\n")));
+
+    let hb_interval = ctx
+        .state
+        .config
+        .network_retry_interval
+        .min(Duration::from_secs(5))
+        .max(Duration::from_millis(20));
+
+    tokio::spawn(async move {
+        let (stop_hb_tx, mut stop_hb_rx) = tokio::sync::oneshot::channel::<()>();
+        let hb_tx = tx.clone();
+        let hb_handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut stop_hb_rx => break,
+                    _ = hb_tx.closed() => break,
+                    _ = tokio::time::sleep(hb_interval) => {
+                        if hb_tx.send(Ok(Bytes::from_static(b": keepalive\n\n"))).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let loop_res = tokio::select! {
+            _ = tx.closed() => None,
+            r = async {
+                tokio::time::sleep(first_wait).await;
+                execute_passthrough_loop(&mut ctx, true).await
+            } => Some(r),
+        };
+
+        let _ = stop_hb_tx.send(());
+        let _ = hb_handle.await;
+
+        let Some(outcome) = loop_res else {
+            return;
+        };
+        match outcome {
+            Ok(PassthroughOutcome::Respond(resp)) => {
+                if resp.status().is_success() {
+                    let mut body_stream = resp.into_body().into_data_stream();
+                    while let Some(item) = body_stream.next().await {
+                        let mapped = match item {
+                            Ok(b) => Ok(b),
+                            Err(e) => Err(std::io::Error::other(e.to_string())),
+                        };
+                        if tx.send(mapped).await.is_err() {
+                            break;
+                        }
+                    }
+                } else {
+                    let st = resp.status();
+                    let raw = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                        .await
+                        .unwrap_or_default();
+                    let frame = format_sse_error_event(st, &raw);
+                    let _ = tx.send(Ok(Bytes::from(frame))).await;
+                }
+            }
+            Ok(PassthroughOutcome::UpgradeSse { .. }) => {}
+            Err(err) => {
+                let (_st, val) = err.status_and_json();
+                if let Ok(compact) = serde_json::to_string(&val) {
+                    let _ = tx
+                        .send(Ok(Bytes::from(format!("data: {compact}\n\n"))))
+                        .await;
+                }
+            }
+        }
+    });
+
+    let stream = stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("text/event-stream"),
+    );
+    headers.insert(
+        http::header::CACHE_CONTROL,
+        http::HeaderValue::from_static("no-cache"),
+    );
+    build_stream_response(StatusCode::OK, headers, Body::from_stream(stream))
+}
+
+fn format_sse_error_event(status: StatusCode, raw: &[u8]) -> String {
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(raw)
+        && val.get("error").is_some()
+        && let Ok(compact) = serde_json::to_string(&val)
+    {
+        return format!("data: {compact}\n\n");
+    }
+    let fallback = json!({
+        "error": {
+            "code": status.as_u16(),
+            "message": String::from_utf8_lossy(raw),
+            "status": "UNAVAILABLE",
+        }
+    });
+    format!("data: {fallback}\n\n")
+}
+
+fn build_network_unavailable_response(reason: &str) -> Response {
+    let body = json!({
+        "error": {
+            "code": 503,
+            "message": format!("agy-proxy: upstream unreachable ({reason})"),
+            "status": "UNAVAILABLE",
+            "details": [{
+                "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                "retryDelay": "15s",
+            }],
+        }
+    });
+    let mut resp = (StatusCode::SERVICE_UNAVAILABLE, axum::Json(body)).into_response();
+    resp.headers_mut().insert(
+        http::header::RETRY_AFTER,
+        http::HeaderValue::from_static("15"),
+    );
+    resp
+}
+
+async fn execute_passthrough_loop(
+    ctx: &mut PassthroughCtx,
+    in_sse_keepalive: bool,
+) -> Result<PassthroughOutcome, ProxyError> {
+    let is_sse_req = ctx.path_and_query.contains("alt=sse");
+
+    loop {
+        let now = now_unix();
+        let (snap, routing_model) = {
+            let mut store = ctx.state.store.write().await;
+            let active = store.active_model().map(str::to_owned);
+            let routing_model = if ctx.inspection.is_usage_or_model_query {
+                ctx.inspection.model.clone().or(active)
+            } else {
+                ctx.inspection.model.clone()
+            };
+            let selected = if ctx.inspection.is_usage_or_model_query {
+                store.select_for_usage_or_metadata(routing_model.as_deref(), &ctx.excluded, now)
+            } else {
+                store.select_fill_first(routing_model.as_deref(), &ctx.excluded, now)
+            };
+            match selected {
+                Ok(snap) => (snap, routing_model),
+                Err(fail) => {
+                    return Ok(PassthroughOutcome::Respond(build_exhausted_response(
+                        fail.all_quota_only,
+                        &fail.summary,
+                    )));
+                }
+            }
+        };
+
+        let access_token = match ensure_fresh_token(&ctx.state, &snap, false).await {
+            Ok(tok) => tok,
+            Err(ProxyError::Http(net_err)) => {
+                let reason = format!("oauth token refresh transport error: {net_err}");
+                match ctx.decide_network_retry(&reason, is_sse_req, in_sse_keepalive) {
+                    Some(RetryAction::UpgradeSse { first_wait }) => {
+                        return Ok(PassthroughOutcome::UpgradeSse { first_wait });
+                    }
+                    Some(RetryAction::Sleep(step)) => {
+                        tokio::time::sleep(step).await;
+                        continue;
+                    }
+                    None => {
+                        return Ok(PassthroughOutcome::Respond(
+                            build_network_unavailable_response(&reason),
+                        ));
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(account = %snap.email, %err, "OAuth token refresh rejected; cooling account");
+                mark_global_cooldown_and_save(
+                    &ctx.state,
+                    &snap.email,
+                    Duration::from_secs(300),
+                    format!("oauth refresh failed: {err}"),
+                )
+                .await;
+                ctx.excluded.insert(snap.email);
+                sleep_jitter(ctx.state.config.failover_jitter).await;
+                continue;
+            }
+        };
+
+        let target_url = format!(
+            "{}{}",
+            ctx.state.config.upstream_base.trim_end_matches('/'),
+            ctx.path_and_query
+        );
+        let out_headers = filter_request_headers(&ctx.req_headers, &access_token);
+        let out_body = prepare_body_for_account(&ctx.raw_body, &snap.project_id);
+
+        tracing::debug!(
+            method = %ctx.method,
+            path = %ctx.path_and_query,
+            account = %snap.email,
+            index = snap.index,
+            model = ?routing_model,
+            "forwarding request"
+        );
+
+        let resp = match ctx
+            .state
+            .http
+            .request(ctx.method.clone(), &target_url)
+            .headers(out_headers)
+            .body(out_body.into_owned())
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                let reason = format!("upstream transport error: {err}");
+                match ctx.decide_network_retry(&reason, is_sse_req, in_sse_keepalive) {
+                    Some(RetryAction::UpgradeSse { first_wait }) => {
+                        return Ok(PassthroughOutcome::UpgradeSse { first_wait });
+                    }
+                    Some(RetryAction::Sleep(step)) => {
+                        tokio::time::sleep(step).await;
+                        continue;
+                    }
+                    None => {
+                        return Ok(PassthroughOutcome::Respond(
+                            build_network_unavailable_response(&reason),
+                        ));
+                    }
+                }
+            }
+        };
+
+        let status = resp.status();
+        let resp_headers = resp.headers().clone();
+
+        if status == StatusCode::UNAUTHORIZED {
+            ctx.clear_outage();
+            if ctx.refreshed_on_401.insert(snap.email.clone()) {
+                tracing::info!(account = %snap.email, "received HTTP 401; forcing OAuth token refresh");
+                match ensure_fresh_token(&ctx.state, &snap, true).await {
+                    Ok(_) => continue,
+                    Err(ProxyError::Http(net_err)) => {
+                        ctx.refreshed_on_401.remove(&snap.email);
+                        let reason = format!("401 oauth refresh transport error: {net_err}");
+                        match ctx.decide_network_retry(&reason, is_sse_req, in_sse_keepalive) {
+                            Some(RetryAction::UpgradeSse { first_wait }) => {
+                                return Ok(PassthroughOutcome::UpgradeSse { first_wait });
+                            }
+                            Some(RetryAction::Sleep(step)) => {
+                                tokio::time::sleep(step).await;
+                                continue;
+                            }
+                            None => {
+                                return Ok(PassthroughOutcome::Respond(
+                                    build_network_unavailable_response(&reason),
+                                ));
+                            }
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            mark_global_cooldown_and_save(
+                &ctx.state,
+                &snap.email,
+                Duration::from_secs(300),
+                "HTTP 401 Unauthorized after refresh".to_owned(),
+            )
+            .await;
+            ctx.excluded.insert(snap.email);
+            sleep_jitter(ctx.state.config.failover_jitter).await;
+            continue;
+        }
+
+        if status == StatusCode::TOO_MANY_REQUESTS
+            || status == StatusCode::SERVICE_UNAVAILABLE
+            || status == StatusCode::BAD_GATEWAY
+            || status == StatusCode::GATEWAY_TIMEOUT
+        {
+            let err_bytes = match resp.bytes().await {
+                Ok(b) => b,
+                Err(err) => {
+                    let reason = format!("error reading {status} body: {err}");
+                    match ctx.decide_network_retry(&reason, is_sse_req, in_sse_keepalive) {
+                        Some(RetryAction::UpgradeSse { first_wait }) => {
+                            return Ok(PassthroughOutcome::UpgradeSse { first_wait });
+                        }
+                        Some(RetryAction::Sleep(step)) => {
+                            tokio::time::sleep(step).await;
+                            continue;
+                        }
+                        None => {
+                            return Ok(PassthroughOutcome::Respond(
+                                build_network_unavailable_response(&reason),
+                            ));
+                        }
+                    }
+                }
+            };
+            if is_quota_http_error(status, &err_bytes) {
+                ctx.clear_outage();
+                let now = now_unix();
+                let cached_reset = cached_reset_for(&snap, ctx.inspection.model.as_deref(), now);
+                let (cooldown, scope, reason) = parse_quota_cooldown(
+                    &resp_headers,
+                    &err_bytes,
+                    ctx.state.config.default_quota_cooldown,
+                    now,
+                    ctx.inspection.model.as_deref(),
+                    cached_reset,
+                );
+                handle_quota_hit(
+                    &ctx.state,
+                    &snap.email,
+                    ctx.inspection.model.as_deref(),
+                    scope,
+                    cooldown,
+                    reason,
+                    &mut ctx.same_account_429_counts,
+                    &mut ctx.excluded,
+                )
+                .await;
+                continue;
+            }
+            let reason = format!("upstream transient HTTP {status}");
+            match ctx.decide_network_retry(&reason, is_sse_req, in_sse_keepalive) {
+                Some(RetryAction::UpgradeSse { first_wait }) => {
+                    return Ok(PassthroughOutcome::UpgradeSse { first_wait });
+                }
+                Some(RetryAction::Sleep(step)) => {
+                    tokio::time::sleep(step).await;
+                    continue;
+                }
+                None => {
+                    return Ok(PassthroughOutcome::Respond(build_buffered_response(
+                        status,
+                        &resp_headers,
+                        err_bytes,
+                    )));
+                }
+            }
+        }
+
+        ctx.clear_outage();
+
+        if status.is_success() && is_sse_response(&ctx.path_and_query, &resp_headers) {
+            match handle_sse_stream(
+                resp,
+                &resp_headers,
+                &ctx.inspection,
+                &ctx.state,
+                &snap.email,
+                Arc::clone(&ctx.req_guard),
+            )
+            .await
+            {
+                Ok(SseOutcome::Relay(response)) => {
+                    if ctx.inspection.is_generation {
+                        trigger_auto_refresh_after_real_request(
+                            &ctx.state,
+                            &snap.email,
+                            ctx.inspection.model.as_deref(),
+                        )
+                        .await;
+                    }
+                    return Ok(PassthroughOutcome::Respond(response));
+                }
+                Ok(SseOutcome::QuotaError { cooldown, reason }) => {
+                    let scope = ctx
+                        .inspection
+                        .model
+                        .as_deref()
+                        .map(|_| QuotaScope::Model)
+                        .unwrap_or(QuotaScope::Global);
+                    handle_quota_hit(
+                        &ctx.state,
+                        &snap.email,
+                        ctx.inspection.model.as_deref(),
+                        scope,
+                        cooldown,
+                        reason,
+                        &mut ctx.same_account_429_counts,
+                        &mut ctx.excluded,
+                    )
+                    .await;
+                    continue;
+                }
+                Ok(SseOutcome::ContextLoss { detail }) => {
+                    disable_entire_account(
+                        &ctx.state,
+                        &snap.email,
+                        DisableKind::ContextLoss,
+                        ctx.state.config.context_loss_cooldown,
+                        detail,
+                    )
+                    .await;
+                    ctx.excluded.insert(snap.email);
+                    sleep_jitter(ctx.state.config.failover_jitter).await;
+                    continue;
+                }
+                Err(ProxyError::Http(net_err)) => {
+                    let reason = format!("SSE preflight transport drop: {net_err}");
+                    match ctx.decide_network_retry(&reason, is_sse_req, in_sse_keepalive) {
+                        Some(RetryAction::UpgradeSse { first_wait }) => {
+                            return Ok(PassthroughOutcome::UpgradeSse { first_wait });
+                        }
+                        Some(RetryAction::Sleep(step)) => {
+                            tokio::time::sleep(step).await;
+                            continue;
+                        }
+                        None => {
+                            return Ok(PassthroughOutcome::Respond(
+                                build_network_unavailable_response(&reason),
+                            ));
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(account = %snap.email, %err, "SSE preflight failed; switching account");
+                    ctx.excluded.insert(snap.email);
+                    sleep_jitter(ctx.state.config.failover_jitter).await;
+                    continue;
+                }
+            }
+        }
+
+        let resp_bytes = match resp.bytes().await {
+            Ok(b) => b,
+            Err(err) => {
+                let reason = format!("response body transport drop: {err}");
+                match ctx.decide_network_retry(&reason, is_sse_req, in_sse_keepalive) {
+                    Some(RetryAction::UpgradeSse { first_wait }) => {
+                        return Ok(PassthroughOutcome::UpgradeSse { first_wait });
+                    }
+                    Some(RetryAction::Sleep(step)) => {
+                        tokio::time::sleep(step).await;
+                        continue;
+                    }
+                    None => {
+                        return Ok(PassthroughOutcome::Respond(
+                            build_network_unavailable_response(&reason),
+                        ));
+                    }
+                }
+            }
+        };
+        if status.is_success() {
+            if ctx.inspection.is_load_code_assist {
+                let verif = extract_verification_required_from_load_code_assist(&resp_bytes);
+                let project = extract_project_from_load_code_assist(&resp_bytes);
+                if verif.is_some() || project.is_some() {
+                    let mut store = ctx.state.store.write().await;
+                    let mut changed = false;
+                    if let Some(project_id) = project {
+                        changed |= store.update_project(&snap.email, project_id);
+                    }
+                    if let Some(reason) = verif {
+                        let _ = store.disable_account(
+                            &snap.email,
+                            DisableKind::VerificationRequired,
+                            Duration::ZERO,
+                            reason,
+                            now_unix(),
+                        );
+                        changed = true;
+                    }
+                    if changed && !ctx.state.control.skips_disk_save() {
+                        let _ = store.save().await;
+                    }
+                }
+            }
+
+            if ctx.inspection.is_quota_summary
+                && let Some(buckets) = extract_quota_buckets_from_summary(&resp_bytes, now_unix())
+            {
+                let should_hop = {
+                    let check_now = now_unix();
+                    let mut store = ctx.state.store.write().await;
+                    store.update_quota_buckets(&snap.email, buckets, check_now);
+                    store.clear_verification_required(&snap.email);
+                    if !ctx.state.control.skips_disk_save() {
+                        let _ = store.save().await;
+                    }
+                    if let Some(ref m) = routing_model
+                        && !store.is_account_eligible(&snap.email, Some(m), check_now)
+                    {
+                        let mut next_excluded = ctx.excluded.clone();
+                        next_excluded.insert(snap.email.clone());
+                        store.has_eligible_for(Some(m), &next_excluded, check_now)
+                    } else {
+                        false
+                    }
+                };
+                if should_hop {
+                    tracing::info!(
+                        account = %snap.email,
+                        model = ?routing_model,
+                        "quota summary shows 0% remaining for active model; routing /usage to next fill-first account"
+                    );
+                    ctx.excluded.insert(snap.email);
+                    continue;
+                }
+            }
+
+            if ctx.inspection.is_generation
+                && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&resp_bytes)
+            {
+                match evaluate_chunk_json(
+                    &val,
+                    ctx.inspection.context_profile.as_ref(),
+                    ctx.state.config.default_quota_cooldown,
+                ) {
+                    StreamVerdict::ContextLoss { detail, .. } => {
+                        disable_entire_account(
+                            &ctx.state,
+                            &snap.email,
+                            DisableKind::ContextLoss,
+                            ctx.state.config.context_loss_cooldown,
+                            detail,
+                        )
+                        .await;
+                        ctx.excluded.insert(snap.email);
+                        sleep_jitter(ctx.state.config.failover_jitter).await;
+                        continue;
+                    }
+                    StreamVerdict::InBandQuotaError { cooldown, reason } => {
+                        let scope = ctx
+                            .inspection
+                            .model
+                            .as_deref()
+                            .map(|_| QuotaScope::Model)
+                            .unwrap_or(QuotaScope::Global);
+                        handle_quota_hit(
+                            &ctx.state,
+                            &snap.email,
+                            ctx.inspection.model.as_deref(),
+                            scope,
+                            cooldown,
+                            reason,
+                            &mut ctx.same_account_429_counts,
+                            &mut ctx.excluded,
+                        )
+                        .await;
+                        continue;
+                    }
+                    StreamVerdict::Healthy | StreamVerdict::NeedMore => {
+                        if let Some(delta) = extract_usage_delta(&val) {
+                            persist_usage(
+                                &ctx.state,
+                                &snap.email,
+                                ctx.inspection.model.as_deref(),
+                                ctx.inspection.context_profile.as_ref(),
+                                &delta,
+                            )
+                            .await;
+                        }
+                        trigger_auto_refresh_after_real_request(
+                            &ctx.state,
+                            &snap.email,
+                            ctx.inspection.model.as_deref(),
+                        )
+                        .await;
+                    }
+                }
+            }
+        } else if let Some(ban_reason) = is_account_disabled_http_error(status, &resp_bytes) {
+            disable_entire_account(
+                &ctx.state,
+                &snap.email,
+                DisableKind::Banned,
+                Duration::ZERO,
+                format!("HTTP 403 account disabled: {ban_reason}"),
+            )
+            .await;
+            ctx.excluded.insert(snap.email);
+            sleep_jitter(ctx.state.config.failover_jitter).await;
+            continue;
+        } else if let Some(verif_reason) = is_account_verification_http_error(status, &resp_bytes) {
+            disable_entire_account(
+                &ctx.state,
+                &snap.email,
+                DisableKind::VerificationRequired,
+                Duration::ZERO,
+                verif_reason,
+            )
+            .await;
+            ctx.excluded.insert(snap.email);
+            sleep_jitter(ctx.state.config.failover_jitter).await;
+            continue;
+        } else if is_quota_http_error(status, &resp_bytes) {
+            let now = now_unix();
+            let cached_reset = cached_reset_for(&snap, ctx.inspection.model.as_deref(), now);
+            let (cooldown, scope, reason) = parse_quota_cooldown(
+                &resp_headers,
+                &resp_bytes,
+                ctx.state.config.default_quota_cooldown,
+                now,
+                ctx.inspection.model.as_deref(),
+                cached_reset,
+            );
+            handle_quota_hit(
+                &ctx.state,
+                &snap.email,
+                ctx.inspection.model.as_deref(),
+                scope,
+                cooldown,
+                reason,
+                &mut ctx.same_account_429_counts,
+                &mut ctx.excluded,
+            )
+            .await;
+            continue;
+        }
+
+        return Ok(PassthroughOutcome::Respond(build_buffered_response(
+            status,
+            &resp_headers,
+            resp_bytes,
+        )));
+    }
+}
+
+async fn ensure_fresh_token(
+    state: &AppState,
+    snap: &AccountSnapshot,
+    force: bool,
+) -> Result<String, ProxyError> {
+    let now = now_unix();
+    if !force && snap.expires_at_unix > now + 60 {
+        return Ok(snap.access_token.clone());
+    }
+
+    let _guard = state.refresh_lock.lock().await;
+    // Re-check inside lock in case a sibling request already refreshed this account.
+    if !force {
+        let store = state.store.read().await;
+        if let Some(acc) = store
+            .accounts()
+            .iter()
+            .find(|a| a.email.eq_ignore_ascii_case(&snap.email))
+            && acc.expires_at_unix > now_unix() + 60
+        {
+            return Ok(acc.access_token.clone());
+        }
+    }
+
+    let (new_token, new_exp) = refresh_access_token(
+        &state.http,
+        &state.config.oauth_client_id,
+        &state.config.oauth_client_secret,
+        &snap.refresh_token,
+    )
+    .await?;
+
+    let mut store = state.store.write().await;
+    store.update_token(&snap.email, new_token.clone(), new_exp);
+    store.save().await?;
+    Ok(new_token)
+}
+
+async fn mark_global_cooldown_and_save(
+    state: &AppState,
+    email: &str,
+    duration: Duration,
+    reason: String,
+) {
+    let mut store = state.store.write().await;
+    store.mark_global_cooldown(email, duration, reason, now_unix());
+    let _ = store.save().await;
+}
+
+fn cached_reset_for(snap: &AccountSnapshot, model: Option<&str>, now: u64) -> Option<u64> {
+    let group = model.map(model_quota_group).unwrap_or("gemini");
+    snap.quota_buckets
+        .iter()
+        .filter(|b| b.bucket_id.starts_with(group))
+        .filter_map(|b| b.reset_at_unix.filter(|&ts| ts > now))
+        .min()
+}
+
+async fn save_store_if_owning(state: &AppState, store: &AccountStore) {
+    if !state.control.skips_disk_save() {
+        let _ = store.save().await;
+    }
+}
+
+async fn persist_usage(
+    state: &AppState,
+    email: &str,
+    model: Option<&str>,
+    context_profile: Option<&ContextProfile>,
+    delta: &UsageDelta,
+) {
+    let now = now_unix();
+    {
+        let mut store = state.store.write().await;
+        store.record_usage(email, model, delta, now);
+        save_store_if_owning(state, &store).await;
+    }
+    if delta.prompt_tokens > 0
+        && let Some(prof) = context_profile
+    {
+        state
+            .watermarks
+            .write()
+            .await
+            .record(prof, delta.prompt_tokens, now);
+    }
+}
+
+async fn record_quota_cooldown(
+    state: &AppState,
+    email: &str,
+    model: Option<&str>,
+    scope: QuotaScope,
+    cooldown: Duration,
+    reason: String,
+) {
+    tracing::warn!(
+        account = %email,
+        model = ?model,
+        ?scope,
+        cooldown_secs = cooldown.as_secs(),
+        %reason,
+        "account quota/capacity exhausted; cooling down until reset and switching fill-first account"
+    );
+    let mut store = state.store.write().await;
+    let now = now_unix();
+    match scope {
+        QuotaScope::Model => {
+            if let Some(m) = model {
+                store.mark_model_cooldown(email, m, cooldown, reason, now);
+            } else {
+                store.mark_global_cooldown(email, cooldown, reason, now);
+            }
+        }
+        QuotaScope::Group(g) => {
+            store.mark_group_cooldown(email, g, cooldown, reason, now);
+        }
+        QuotaScope::Global => {
+            store.mark_global_cooldown(email, cooldown, reason, now);
+        }
+    }
+    save_store_if_owning(state, &store).await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_quota_hit(
+    state: &AppState,
+    email: &str,
+    model: Option<&str>,
+    scope: QuotaScope,
+    cooldown: Duration,
+    reason: String,
+    same_account_429_counts: &mut HashMap<String, u32>,
+    excluded: &mut HashSet<String>,
+) {
+    let retries = same_account_429_counts.entry(email.to_owned()).or_insert(0);
+    if *retries < state.config.same_account_429_retries {
+        *retries += 1;
+        let wait = jitter_duration(state.config.same_account_429_backoff);
+        tracing::info!(
+            account = %email,
+            model = ?model,
+            retry = *retries,
+            wait_ms = wait.as_millis(),
+            %reason,
+            "received 429; retrying same account after jittered backoff before switching (anti-probe)"
+        );
+        tokio::time::sleep(wait).await;
+        return;
+    }
+
+    record_quota_cooldown(state, email, model, scope, cooldown, reason).await;
+    excluded.insert(email.to_owned());
+    sleep_jitter(state.config.failover_jitter).await;
+}
+
+async fn disable_entire_account(
+    state: &AppState,
+    email: &str,
+    kind: DisableKind,
+    cooldown: Duration,
+    reason: String,
+) {
+    tracing::error!(
+        account = %email,
+        ?kind,
+        cooldown_secs = cooldown.as_secs(),
+        %reason,
+        "DISABLING ENTIRE ACCOUNT temporarily and replaying request on next account"
+    );
+    let mut store = state.store.write().await;
+    let _ = store.disable_account(email, kind, cooldown, reason, now_unix());
+    save_store_if_owning(state, &store).await;
+}
+
+fn jitter_duration(base: Duration) -> Duration {
+    if base.is_zero() {
+        return Duration::ZERO;
+    }
+    // Scale 0.80x..=1.40x using random UUID bits to avoid synchronized timing fingerprints.
+    let rand_milli = (uuid::Uuid::new_v4().as_u128() % 601) as u64;
+    let factor_num = 800 + rand_milli;
+    Duration::from_millis((base.as_millis() as u64).saturating_mul(factor_num) / 1_000)
+}
+
+async fn sleep_jitter(base: Duration) {
+    let dur = jitter_duration(base);
+    if !dur.is_zero() {
+        tokio::time::sleep(dur).await;
+    }
+}
+
+enum SseOutcome {
+    Relay(Response),
+    QuotaError { cooldown: Duration, reason: String },
+    ContextLoss { detail: String },
+}
+
+async fn handle_sse_stream(
+    resp: reqwest::Response,
+    resp_headers: &HeaderMap,
+    inspection: &RequestInspection,
+    state: &AppState,
+    email: &str,
+    req_guard: Arc<ActiveRequestGuard>,
+) -> Result<SseOutcome, ProxyError> {
+    let status = resp.status();
+    let filtered_headers = filter_response_headers(resp_headers);
+    let mut upstream = resp.bytes_stream();
+    let default_quota_cooldown = state.config.default_quota_cooldown;
+
+    let guard_active = inspection
+        .context_profile
+        .as_ref()
+        .is_some_and(|p| p.guard_active);
+
+    let mut scanner = SseEventScanner::new();
+    let mut buffered_raw = Vec::new();
+    let mut collected_text = String::new();
+    let mut last_usage: Option<UsageDelta> = None;
+
+    while let Some(chunk_res) = upstream.next().await {
+        let chunk = chunk_res?;
+        buffered_raw.extend_from_slice(&chunk);
+
+        let events = scanner.push(&chunk);
+        let mut healthy = false;
+
+        for ev in events {
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&ev) else {
+                continue;
+            };
+            if let Some(delta) = extract_usage_delta(&val) {
+                last_usage = Some(delta);
+            }
+            let text_piece = extract_candidate_text(&val);
+            if !text_piece.is_empty() {
+                collected_text.push_str(&text_piece);
+            }
+            match evaluate_chunk_json(
+                &val,
+                inspection.context_profile.as_ref(),
+                default_quota_cooldown,
+            ) {
+                StreamVerdict::InBandQuotaError { cooldown, reason } => {
+                    return Ok(SseOutcome::QuotaError { cooldown, reason });
+                }
+                StreamVerdict::ContextLoss { detail, .. } => {
+                    return Ok(SseOutcome::ContextLoss { detail });
+                }
+                StreamVerdict::Healthy => {
+                    healthy = true;
+                }
+                StreamVerdict::NeedMore => {}
+            }
+        }
+
+        // For unguarded small requests without an error frame on the first chunk, stream live
+        // right away while passively tracking usageMetadata until EOF.
+        if healthy || (!guard_active && !buffered_raw.is_empty() && !scanner.has_partial_event()) {
+            let prefix = Bytes::from(buffered_raw);
+            let relay_stream = build_tracked_relay_stream(
+                prefix,
+                upstream,
+                scanner,
+                last_usage,
+                state.clone(),
+                email.to_owned(),
+                inspection.model.clone(),
+                inspection.context_profile.clone(),
+                Arc::clone(&req_guard),
+            );
+            return Ok(SseOutcome::Relay(build_stream_response(
+                status,
+                filtered_headers,
+                Body::from_stream(relay_stream),
+            )));
+        }
+    }
+
+    if let Some(tail) = scanner.finish()
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&tail)
+    {
+        if let Some(delta) = extract_usage_delta(&val) {
+            last_usage = Some(delta);
+        }
+        let text_piece = extract_candidate_text(&val);
+        if !text_piece.is_empty() {
+            collected_text.push_str(&text_piece);
+        }
+        match evaluate_chunk_json(
+            &val,
+            inspection.context_profile.as_ref(),
+            default_quota_cooldown,
+        ) {
+            StreamVerdict::InBandQuotaError { cooldown, reason } => {
+                return Ok(SseOutcome::QuotaError { cooldown, reason });
+            }
+            StreamVerdict::ContextLoss { detail, .. } => {
+                return Ok(SseOutcome::ContextLoss { detail });
+            }
+            StreamVerdict::Healthy => {
+                if let Some(delta) = last_usage {
+                    persist_usage(
+                        state,
+                        email,
+                        inspection.model.as_deref(),
+                        inspection.context_profile.as_ref(),
+                        &delta,
+                    )
+                    .await;
+                }
+                return Ok(SseOutcome::Relay(build_stream_response(
+                    status,
+                    filtered_headers,
+                    Body::from(Bytes::from(buffered_raw)),
+                )));
+            }
+            StreamVerdict::NeedMore => {}
+        }
+    }
+
+    match finalize_eof_verdict(inspection.context_profile.as_ref(), &collected_text) {
+        StreamVerdict::ContextLoss { detail, .. } => Ok(SseOutcome::ContextLoss { detail }),
+        StreamVerdict::InBandQuotaError { cooldown, reason } => {
+            Ok(SseOutcome::QuotaError { cooldown, reason })
+        }
+        StreamVerdict::Healthy | StreamVerdict::NeedMore => {
+            if let Some(delta) = last_usage {
+                persist_usage(
+                    state,
+                    email,
+                    inspection.model.as_deref(),
+                    inspection.context_profile.as_ref(),
+                    &delta,
+                )
+                .await;
+            }
+            Ok(SseOutcome::Relay(build_stream_response(
+                status,
+                filtered_headers,
+                Body::from(Bytes::from(buffered_raw)),
+            )))
+        }
+    }
+}
+
+struct RelayTrackState<S> {
+    prefix: Option<Bytes>,
+    upstream: S,
+    scanner: SseEventScanner,
+    last_usage: Option<UsageDelta>,
+    recorded: bool,
+    state: AppState,
+    email: String,
+    model: Option<String>,
+    context_profile: Option<ContextProfile>,
+    _req_guard: Arc<ActiveRequestGuard>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_tracked_relay_stream<S>(
+    prefix: Bytes,
+    upstream: S,
+    scanner: SseEventScanner,
+    last_usage: Option<UsageDelta>,
+    state: AppState,
+    email: String,
+    model: Option<String>,
+    context_profile: Option<ContextProfile>,
+    req_guard: Arc<ActiveRequestGuard>,
+) -> impl futures::Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static
+where
+    S: futures::Stream<Item = Result<Bytes, reqwest::Error>> + Unpin + Send + 'static,
+{
+    let init = RelayTrackState {
+        prefix: Some(prefix),
+        upstream,
+        scanner,
+        last_usage,
+        recorded: false,
+        state,
+        email,
+        model,
+        context_profile,
+        _req_guard: req_guard,
+    };
+
+    stream::unfold(init, |mut st| async move {
+        if let Some(pref) = st.prefix.take() {
+            return Some((Ok(pref), st));
+        }
+        match st.upstream.next().await {
+            Some(Ok(chunk)) => {
+                for ev in st.scanner.push(&chunk) {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&ev)
+                        && let Some(delta) = extract_usage_delta(&val)
+                    {
+                        st.last_usage = Some(delta);
+                    }
+                }
+                Some((Ok(chunk), st))
+            }
+            Some(Err(err)) => Some((Err(err), st)),
+            None => {
+                if !st.recorded {
+                    st.recorded = true;
+                    if let Some(tail) = st.scanner.finish()
+                        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&tail)
+                        && let Some(delta) = extract_usage_delta(&val)
+                    {
+                        st.last_usage = Some(delta);
+                    }
+                    if let Some(ref delta) = st.last_usage {
+                        persist_usage(
+                            &st.state,
+                            &st.email,
+                            st.model.as_deref(),
+                            st.context_profile.as_ref(),
+                            delta,
+                        )
+                        .await;
+                    }
+                }
+                None
+            }
+        }
+    })
+}
+
+fn is_sse_response(path_and_query: &str, headers: &HeaderMap) -> bool {
+    if headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.contains("text/event-stream"))
+    {
+        return true;
+    }
+    path_and_query.contains("alt=sse")
+}
+
+fn build_buffered_response(
+    status: StatusCode,
+    upstream_headers: &HeaderMap,
+    body: Bytes,
+) -> Response {
+    let mut headers = filter_response_headers(upstream_headers);
+    if let Ok(len) = http::HeaderValue::from_str(&body.len().to_string()) {
+        headers.insert(http::header::CONTENT_LENGTH, len);
+    }
+    let mut resp = Response::new(Body::from(body));
+    *resp.status_mut() = status;
+    *resp.headers_mut() = headers;
+    resp
+}
+
+fn build_stream_response(status: StatusCode, headers: HeaderMap, body: Body) -> Response {
+    let mut resp = Response::new(body);
+    *resp.status_mut() = status;
+    *resp.headers_mut() = headers;
+    resp
+}
+
+fn build_exhausted_response(all_quota_only: bool, summary: &str) -> Response {
+    let (status, grpc_status) = if all_quota_only {
+        (StatusCode::TOO_MANY_REQUESTS, "RESOURCE_EXHAUSTED")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE")
+    };
+    let body = json!({
+        "error": {
+            "code": status.as_u16(),
+            "message": format!("agy-proxy: no eligible account available ({summary})"),
+            "status": grpc_status,
+        }
+    });
+    (status, axum::Json(body)).into_response()
+}

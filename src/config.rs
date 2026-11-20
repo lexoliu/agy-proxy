@@ -1,0 +1,328 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use clap::{Parser, Subcommand};
+
+/// Default Google installed-app OAuth client ID matching `agy` consumer login.
+pub const DEFAULT_OAUTH_CLIENT_ID: &str =
+    "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
+
+/// Default Google installed-app OAuth client secret matching `agy` consumer login.
+pub const DEFAULT_OAUTH_CLIENT_SECRET: &str = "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";
+
+/// OAuth scopes requested by `agy` consumer authentication.
+pub const DEFAULT_OAUTH_SCOPES: &[&str] = &[
+    "https://www.googleapis.com/auth/cloud-platform",
+    "https://www.googleapis.com/auth/userinfo.email",
+    "https://www.googleapis.com/auth/userinfo.profile",
+    "https://www.googleapis.com/auth/cclog",
+    "https://www.googleapis.com/auth/experimentsandconfigs",
+    "https://www.googleapis.com/auth/aicode",
+    "openid",
+];
+
+pub const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/auth";
+pub const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+pub const GOOGLE_USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
+pub const DEFAULT_UPSTREAM_URL: &str = "https://daily-cloudcode-pa.googleapis.com";
+pub const DEFAULT_PROJECT_ID: &str = "aicode-consumers";
+
+/// Command-line interface for `agy-proxy`.
+#[derive(Debug, Parser)]
+#[command(name = "agy-proxy", version, about)]
+pub struct Cli {
+    /// Path to the persistent multi-account state file.
+    #[arg(long, env = "AGY_PROXY_STATE", global = true)]
+    pub state: Option<PathBuf>,
+
+    /// Upstream Google Cloud Code base URL.
+    #[arg(
+        long,
+        env = "AGY_PROXY_UPSTREAM",
+        default_value = DEFAULT_UPSTREAM_URL,
+        global = true
+    )]
+    pub upstream: String,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Start the local HTTP reverse proxy for `CLOUD_CODE_URL`.
+    Serve {
+        /// Loopback address to listen on.
+        #[arg(long, env = "AGY_PROXY_LISTEN", default_value = "127.0.0.1:18787")]
+        listen: SocketAddr,
+
+        /// Seconds to disable an entire account after upstream context loss (default: 6 hours).
+        #[arg(long, default_value_t = 21_600)]
+        context_loss_cooldown_secs: u64,
+
+        /// Fallback cooldown in seconds when HTTP 429 omits a reset duration.
+        #[arg(long, default_value_t = 60)]
+        default_quota_cooldown_secs: u64,
+
+        /// Minimum history byte threshold (excluding inline base64 blobs) to guard against context drops.
+        #[arg(long, default_value_t = 60_000)]
+        context_guard_min_history_bytes: usize,
+
+        /// Number of jittered retries on the same account after a 429 before switching accounts (anti-probe).
+        #[arg(long, default_value_t = 1)]
+        same_account_429_retries: u32,
+
+        /// Base backoff in milliseconds before a same-account 429 retry (jittered 0.8x..1.4x).
+        #[arg(long, default_value_t = 1_500)]
+        same_account_429_backoff_ms: u64,
+
+        /// Base jittered delay in milliseconds when switching to a different account on failover.
+        #[arg(long, default_value_t = 800)]
+        failover_jitter_ms: u64,
+
+        /// Maximum seconds to hold SSE streaming requests with keepalives across network outages (0 disables).
+        #[arg(
+            long,
+            env = "AGY_PROXY_NETWORK_RETRY_MAX_SECS",
+            default_value_t = 1_800
+        )]
+        network_retry_max_secs: u64,
+
+        /// Fixed polling interval in milliseconds while waiting for network connectivity to return.
+        #[arg(
+            long,
+            env = "AGY_PROXY_NETWORK_RETRY_INTERVAL_MS",
+            default_value_t = 2_000
+        )]
+        network_retry_interval_ms: u64,
+
+        /// Maximum seconds to drain active in-flight SSE/HTTP requests during shutdown or restart.
+        #[arg(long, default_value_t = 300)]
+        shutdown_grace_secs: u64,
+
+        /// Override persisted 5-hour auto-refresh toggle (`true`/`false`); when omitted, uses state file.
+        #[arg(
+            long,
+            env = "AGY_PROXY_AUTO_REFRESH",
+            num_args = 0..=1,
+            default_missing_value = "true"
+        )]
+        auto_refresh: Option<bool>,
+
+        /// Base jittered delay in milliseconds between auto-refresh warmup pings across accounts.
+        #[arg(long, default_value_t = 3_000)]
+        auto_refresh_jitter_ms: u64,
+    },
+
+    /// Log into a Google account via OAuth and append/update it in fill-first order.
+    Login {
+        /// Optional human-readable label for this account.
+        #[arg(long)]
+        label: Option<String>,
+
+        /// Do not auto-open the system browser; print the URL and wait for callback or pasted code.
+        #[arg(long)]
+        no_browser: bool,
+
+        /// Base URL of a running `agy-proxy serve` instance to register into immediately.
+        #[arg(long, env = "AGY_PROXY_URL", default_value = "http://127.0.0.1:18787")]
+        proxy_url: String,
+    },
+
+    /// List configured accounts, live quota progress bars (via `agy -p /usage`), usage, and health status.
+    Accounts {
+        /// Base URL of a running `agy-proxy serve` instance for live in-memory state.
+        #[arg(long, env = "AGY_PROXY_URL", default_value = "http://127.0.0.1:18787")]
+        proxy_url: String,
+
+        /// Show cached state without fetching live quota via `agy -p /usage`.
+        #[arg(long)]
+        cached: bool,
+    },
+
+    /// Re-enable a disabled or cooled-down account (clears active quota cooldowns by default).
+    Enable {
+        /// Account email or 0-based index.
+        target: String,
+
+        /// Keep active global, group, and per-model quota cooldowns instead of clearing them.
+        #[arg(long)]
+        keep_cooldowns: bool,
+
+        /// Base URL of a running `agy-proxy serve` instance to notify immediately.
+        #[arg(long, env = "AGY_PROXY_URL", default_value = "http://127.0.0.1:18787")]
+        proxy_url: String,
+    },
+
+    /// Temporarily disable an entire account.
+    Disable {
+        /// Account email or 0-based index.
+        target: String,
+
+        /// Disable duration in seconds (default: 6 hours).
+        #[arg(long, default_value_t = 21_600)]
+        seconds: u64,
+
+        /// Optional reason recorded on the account.
+        #[arg(long, default_value = "manually disabled")]
+        reason: String,
+
+        /// Base URL of a running `agy-proxy serve` instance to notify immediately.
+        #[arg(long, env = "AGY_PROXY_URL", default_value = "http://127.0.0.1:18787")]
+        proxy_url: String,
+    },
+
+    /// Move an account to index 0 (highest fill-first priority).
+    Promote {
+        /// Account email or 0-based index.
+        target: String,
+
+        /// Base URL of a running `agy-proxy serve` instance to notify immediately.
+        #[arg(long, env = "AGY_PROXY_URL", default_value = "http://127.0.0.1:18787")]
+        proxy_url: String,
+    },
+
+    /// Remove an account from the state file.
+    Remove {
+        /// Account email or 0-based index.
+        target: String,
+
+        /// Base URL of a running `agy-proxy serve` instance to notify immediately.
+        #[arg(long, env = "AGY_PROXY_URL", default_value = "http://127.0.0.1:18787")]
+        proxy_url: String,
+    },
+
+    /// Gracefully restart a running `agy-proxy serve` instance without dropping in-flight requests.
+    Restart {
+        /// Base URL of a running `agy-proxy serve` instance.
+        #[arg(long, env = "AGY_PROXY_URL", default_value = "http://127.0.0.1:18787")]
+        proxy_url: String,
+    },
+
+    /// Test whether an account is healthy (auth + long-context capacity) and update its state.
+    Test {
+        /// Account email, label, or 0-based index.
+        target: String,
+
+        /// Model to probe with (defaults to active model or `gemini-4-carbon-high`).
+        #[arg(long)]
+        model: Option<String>,
+
+        /// Run a fast lightweight smoke check (~8KB) instead of long-context verification.
+        #[arg(long)]
+        quick: bool,
+
+        /// Base URL of a running `agy-proxy serve` instance to execute through and update immediately.
+        #[arg(long, env = "AGY_PROXY_URL", default_value = "http://127.0.0.1:18787")]
+        proxy_url: String,
+    },
+
+    /// Configure or manually trigger automatic 5-hour quota window refresh for idle accounts.
+    AutoRefresh {
+        #[command(subcommand)]
+        action: AutoRefreshAction,
+
+        /// Base URL of a running `agy-proxy serve` instance to update immediately.
+        #[arg(long, env = "AGY_PROXY_URL", default_value = "http://127.0.0.1:18787")]
+        proxy_url: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AutoRefreshAction {
+    /// Enable on-request automatic 5-hour quota refresh (optionally updating groups/models).
+    On {
+        /// Quota groups to refresh: `gemini`, `3p`, `all`, or comma-separated (e.g. `gemini,3p`).
+        #[arg(long)]
+        groups: Option<String>,
+
+        /// Minimal model used when starting a `gemini-5h` window.
+        #[arg(long)]
+        gemini_model: Option<String>,
+
+        /// Minimal model used when starting a `3p-5h` window.
+        #[arg(long = "3p-model")]
+        third_party_model: Option<String>,
+    },
+
+    /// Disable automatic 5-hour quota refresh.
+    Off,
+
+    /// Update auto-refresh groups or warmup models without changing enabled state.
+    Set {
+        /// Quota groups to refresh: `gemini`, `3p`, `all`, or comma-separated (e.g. `gemini,3p`).
+        #[arg(long)]
+        groups: Option<String>,
+
+        /// Minimal model used when starting a `gemini-5h` window.
+        #[arg(long)]
+        gemini_model: Option<String>,
+
+        /// Minimal model used when starting a `3p-5h` window.
+        #[arg(long = "3p-model")]
+        third_party_model: Option<String>,
+    },
+
+    /// Show current 5-hour auto-refresh settings and per-account window status.
+    Status,
+
+    /// Manually run one 5-hour warmup pass now for all currently idle eligible accounts.
+    Now {
+        /// Optional one-shot group override (`gemini`, `3p`, `all`, or comma-separated).
+        #[arg(long)]
+        groups: Option<String>,
+
+        /// Optional one-shot Gemini warmup model override.
+        #[arg(long)]
+        gemini_model: Option<String>,
+
+        /// Optional one-shot 3p warmup model override.
+        #[arg(long = "3p-model")]
+        third_party_model: Option<String>,
+    },
+}
+
+/// Runtime settings shared by proxy handlers.
+#[derive(Debug, Clone)]
+pub struct RuntimeConfig {
+    pub upstream_base: String,
+    pub agy_bin: String,
+    pub context_loss_cooldown: Duration,
+    pub default_quota_cooldown: Duration,
+    pub context_guard_min_history_bytes: usize,
+    pub same_account_429_retries: u32,
+    pub same_account_429_backoff: Duration,
+    pub failover_jitter: Duration,
+    pub auto_refresh_jitter: Duration,
+    pub network_retry_max: Duration,
+    pub network_retry_interval: Duration,
+    pub oauth_client_id: String,
+    pub oauth_client_secret: String,
+}
+
+impl RuntimeConfig {
+    /// Resolves OAuth client overrides from environment variables if set.
+    pub fn oauth_credentials_from_env() -> (String, String) {
+        let client_id = std::env::var("AGY_PROXY_OAUTH_CLIENT_ID")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_OAUTH_CLIENT_ID.to_owned());
+        let client_secret = std::env::var("AGY_PROXY_OAUTH_CLIENT_SECRET")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_OAUTH_CLIENT_SECRET.to_owned());
+        (client_id, client_secret)
+    }
+}
+
+/// Resolves the persistent account state file path.
+pub fn resolve_state_path(explicit: Option<PathBuf>) -> PathBuf {
+    if let Some(path) = explicit {
+        return path;
+    }
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("agy-proxy")
+        .join("accounts.json")
+}

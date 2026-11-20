@@ -1,0 +1,25 @@
+[package]
+name = "agy-proxy"
+version = "0.1.0"
+edition = "2024"
+description = "Fill-first multi-account Google Code Assist proxy with raw request replay and context-loss protection"
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "tokio", "json", "query"] }
+bytes = { version = "1.11", default-features = false, features = ["std"] }
+clap = { version = "4.6.7", default-features = false, features = ["derive", "std", "help", "usage", "error-context", "env"] }
+dirs = "7.0.0"
+futures = { version = "0.3.34", default-features = false, features = ["std", "async-await"] }
+http = "1"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "stream", "json", "gzip"] }
+serde = { version = "1.0.229", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1.0.152", default-features = false, features = ["std", "raw_value"] }
+thiserror = "2.0.21"
+tokio = { version = "1.53.2", default-features = false, features = ["rt-multi-thread", "macros", "net", "sync", "time", "fs", "io-util", "io-std", "signal", "process"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "env-filter", "ansi"] }
+url = "2"
+uuid = { version = "1.28.0", default-features = false, features = ["v4"] }
+
+[dev-dependencies]
+tokio = { version = "1.53.2", default-features = false, features = ["rt-multi-thread", "macros", "net", "sync", "time"] }

@@ -1,0 +1,2194 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
+use axum::routing::post;
+use futures::StreamExt;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::sync::{Mutex, RwLock};
+
+use agy_proxy::config::RuntimeConfig;
+use agy_proxy::detector::ContextWatermarkCache;
+use agy_proxy::proxy::{
+    AppState, ControlHandles, ShutdownMode, build_router, run_recovery_verifier_once,
+};
+use agy_proxy::store::{AccountRecord, AccountStore, DisableKind, UsageTotals};
+
+#[derive(Clone, Default)]
+struct MockUpstreamLog {
+    calls: Arc<Mutex<Vec<RecordedCall>>>,
+}
+
+#[derive(Clone, Debug)]
+struct RecordedCall {
+    path_and_query: String,
+    auth: Option<String>,
+    custom_header: Option<String>,
+    body: Vec<u8>,
+}
+
+fn make_account(email: &str, token: &str, project_id: &str) -> AccountRecord {
+    AccountRecord {
+        email: email.to_owned(),
+        label: None,
+        refresh_token: format!("rt-{email}"),
+        access_token: token.to_owned(),
+        expires_at_unix: u64::MAX,
+        project_id: project_id.to_owned(),
+        disabled_until_unix: None,
+        disabled_kind: None,
+        disabled_reason: None,
+        pending_recovery_test: false,
+        global_cooldown: None,
+        group_cooldowns: BTreeMap::new(),
+        model_cooldowns: BTreeMap::new(),
+        usage: UsageTotals::default(),
+        quota_buckets: Vec::new(),
+        five_hour_window_until: BTreeMap::new(),
+    }
+}
+
+fn test_app_state(
+    upstream_base: String,
+    agy_bin: String,
+    store: Arc<RwLock<AccountStore>>,
+    control: ControlHandles,
+) -> AppState {
+    AppState {
+        store,
+        watermarks: Arc::new(RwLock::new(ContextWatermarkCache::new())),
+        refresh_lock: Arc::new(Mutex::new(())),
+        auto_refresh_lock: Arc::new(Mutex::new(())),
+        auto_refresh_backoff: Arc::new(RwLock::new(std::collections::HashMap::new())),
+        http: reqwest::Client::new(),
+        config: RuntimeConfig {
+            upstream_base,
+            agy_bin,
+            context_loss_cooldown: Duration::from_secs(21_600),
+            default_quota_cooldown: Duration::from_secs(60),
+            context_guard_min_history_bytes: 1_000,
+            same_account_429_retries: 1,
+            same_account_429_backoff: Duration::from_millis(10),
+            failover_jitter: Duration::from_millis(5),
+            auto_refresh_jitter: Duration::from_millis(5),
+            network_retry_max: Duration::from_secs(3),
+            network_retry_interval: Duration::from_millis(35),
+            oauth_client_id: "cid".to_owned(),
+            oauth_client_secret: "csec".to_owned(),
+        },
+        control,
+    }
+}
+
+async fn start_proxy(
+    upstream_base: String,
+    accounts: Vec<AccountRecord>,
+    state_file: std::path::PathBuf,
+) -> (
+    String,
+    Arc<RwLock<AccountStore>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let store = Arc::new(RwLock::new(AccountStore::new(state_file, accounts)));
+    let app_state = test_app_state(
+        upstream_base,
+        "agy".to_owned(),
+        Arc::clone(&store),
+        ControlHandles::default(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(app_state)).await;
+    });
+    (format!("http://{addr}"), store, handle)
+}
+
+async fn start_mock_upstream<F, Fut>(
+    handler: F,
+) -> (String, MockUpstreamLog, tokio::task::JoinHandle<()>)
+where
+    F: Fn(RecordedCall) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Response> + Send + 'static,
+{
+    let log = MockUpstreamLog::default();
+    let cb = Arc::new(handler);
+    let log_ref = log.clone();
+
+    let app = Router::new()
+        .fallback(post(
+            move |State((log, cb)): State<(MockUpstreamLog, Arc<F>)>, req: Request| async move {
+                let pq = req
+                    .uri()
+                    .path_and_query()
+                    .map(|p| p.as_str().to_owned())
+                    .unwrap_or_default();
+                let auth = req
+                    .headers()
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let custom = req
+                    .headers()
+                    .get("x-goog-request-reason")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let body = axum::body::to_bytes(req.into_body(), 16 * 1024 * 1024)
+                    .await
+                    .unwrap()
+                    .to_vec();
+                let call = RecordedCall {
+                    path_and_query: pq,
+                    auth,
+                    custom_header: custom,
+                    body,
+                };
+                log.calls.lock().await.push(call.clone());
+                cb(call).await
+            },
+        ))
+        .with_state((log_ref, cb));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), log, handle)
+}
+
+fn make_sse_response(chunks: &[Value]) -> Response {
+    let mut payload = String::new();
+    for c in chunks {
+        payload.push_str("data: ");
+        payload.push_str(&c.to_string());
+        payload.push_str("\n\n");
+    }
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        http::header::CONTENT_TYPE,
+        "text/event-stream".parse().unwrap(),
+    );
+    let mut resp = Response::new(Body::from(payload));
+    *resp.status_mut() = StatusCode::OK;
+    *resp.headers_mut() = headers;
+    resp
+}
+
+fn large_history_body(project: &str) -> Vec<u8> {
+    let turns: Vec<Value> = (0..6)
+        .map(|i| json!({"role": "user", "parts": [{"text": format!("turn {i} {}", "x".repeat(25_000))}]}))
+        .collect();
+    serde_json::to_vec(&json!({
+        "project": project,
+        "model": "gemini-4-carbon-high",
+        "request": { "contents": turns },
+        "userAgent": "antigravity"
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn fill_first_replays_raw_body_across_429_and_disables_whole_account_on_context_loss() {
+    let tmp = std::env::temp_dir().join(format!("agy_proxy_test_{}.json", uuid::Uuid::new_v4()));
+    let (upstream_url, log, up_handle) = start_mock_upstream(|call| async move {
+        match call.auth.as_deref() {
+            Some("Bearer tok-a") if call.path_and_query.contains("streamGenerateContent") => {
+                // Account A silently drops 150KB context down to 19K tokens.
+                make_sse_response(&[json!({
+                    "response": {
+                        "candidates": [{"content": {"parts": [{"text": "这是我们当前对话的起始"}]}}],
+                        "usageMetadata": {"promptTokenCount": 19_190, "totalTokenCount": 19_210}
+                    }
+                })])
+            }
+            Some("Bearer tok-b") if call.path_and_query.contains("streamGenerateContent") => {
+                // Account B returns 429 quota exhaustion.
+                let err = json!({
+                    "error": {
+                        "code": 429,
+                        "message": "You have exhausted your capacity on this model. Your quota will reset after 4m12s.",
+                        "status": "RESOURCE_EXHAUSTED"
+                    }
+                });
+                let mut resp = Response::new(Body::from(err.to_string()));
+                *resp.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+                resp
+            }
+            Some("Bearer tok-c") if call.path_and_query.contains("streamGenerateContent") => {
+                // Account C serves full context cleanly.
+                make_sse_response(&[
+                    json!({
+                        "response": {
+                            "candidates": [{"content": {"parts": [{"text": "Continuing Helios task"}]}}],
+                            "usageMetadata": {"promptTokenCount": 42_000, "totalTokenCount": 42_050}
+                        }
+                    }),
+                    json!({
+                        "response": {
+                            "candidates": [{"finishReason": "STOP"}],
+                            "usageMetadata": {"promptTokenCount": 42_000, "totalTokenCount": 42_060}
+                        }
+                    }),
+                ])
+            }
+            _ => {
+                let mut resp = Response::new(Body::from(r#"{"currentTier":{"id":"free-tier"}}"#));
+                *resp.status_mut() = StatusCode::OK;
+                resp
+            }
+        }
+    })
+    .await;
+
+    let (proxy_url, store, proxy_handle) = start_proxy(
+        upstream_url,
+        vec![
+            make_account("a@gmail.com", "tok-a", "proj-a"),
+            make_account("b@gmail.com", "tok-b", "proj-a"),
+            make_account("c@gmail.com", "tok-c", "proj-c"),
+        ],
+        tmp.clone(),
+    )
+    .await;
+
+    let raw_req = large_history_body("proj-a");
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!(
+            "{proxy_url}/v1internal:streamGenerateContent?alt=sse"
+        ))
+        .header("content-type", "application/json")
+        .header("x-goog-request-reason", "interactive")
+        .body(raw_req.clone())
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body_text = resp.text().await.unwrap();
+    assert!(body_text.contains("Continuing Helios task"));
+    assert!(!body_text.contains("这是我们当前对话的起始"));
+
+    let calls = log.calls.lock().await;
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[0].auth.as_deref(), Some("Bearer tok-a"));
+    assert_eq!(calls[0].custom_header.as_deref(), Some("interactive"));
+    // Unchanged project -> exact byte-for-byte replay on A and both B attempts.
+    assert_eq!(calls[0].body, raw_req);
+    assert_eq!(calls[1].auth.as_deref(), Some("Bearer tok-b"));
+    assert_eq!(calls[1].body, raw_req);
+    assert_eq!(calls[2].auth.as_deref(), Some("Bearer tok-b"));
+    assert_eq!(calls[2].body, raw_req);
+    // Account C has different project (`proj-c`), so only top-level `project` changed while `request` stayed intact.
+    assert_eq!(calls[3].auth.as_deref(), Some("Bearer tok-c"));
+    let c_json: Value = serde_json::from_slice(&calls[3].body).unwrap();
+    assert_eq!(c_json["project"], "proj-c");
+    assert_eq!(
+        c_json["request"],
+        serde_json::from_slice::<Value>(&raw_req).unwrap()["request"]
+    );
+    drop(calls);
+
+    // Non-model endpoint (`loadCodeAssist`) must ALSO skip Account A (whole account disabled),
+    // while picking Account B (since only Carbon hit 429 on B, not global/loadCodeAssist).
+    let lca = client
+        .post(format!("{proxy_url}/v1internal:loadCodeAssist"))
+        .body(r#"{"metadata":{"ideType":"ANTIGRAVITY"}}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lca.status(), StatusCode::OK);
+    let calls = log.calls.lock().await;
+    assert_eq!(calls.last().unwrap().auth.as_deref(), Some("Bearer tok-b"));
+    drop(calls);
+
+    // Verify Account A is disabled across the whole account in store.
+    {
+        let st = store.read().await;
+        assert!(st.accounts()[0].disabled_until_unix.is_some());
+    }
+
+    // Re-enabling Account A restores Fill-First priority back to A.
+    let en = client
+        .post(format!("{proxy_url}/_proxy/accounts/a@gmail.com/enable"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(en.status(), StatusCode::OK);
+
+    let lca2 = client
+        .post(format!("{proxy_url}/v1internal:loadCodeAssist"))
+        .body(r#"{"metadata":{"ideType":"ANTIGRAVITY"}}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lca2.status(), StatusCode::OK);
+    assert_eq!(
+        log.calls.lock().await.last().unwrap().auth.as_deref(),
+        Some("Bearer tok-a")
+    );
+
+    proxy_handle.abort();
+    up_handle.abort();
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[tokio::test]
+async fn bait_429_retries_same_account_and_avoids_switching() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = std::env::temp_dir().join(format!("agy_proxy_test_{}.json", uuid::Uuid::new_v4()));
+    let a_hits = Arc::new(AtomicUsize::new(0));
+    let a_hits_cb = Arc::clone(&a_hits);
+
+    let (upstream_url, log, up_handle) = start_mock_upstream(move |call| {
+        let hits = Arc::clone(&a_hits_cb);
+        async move {
+            assert_eq!(call.auth.as_deref(), Some("Bearer tok-a"));
+            let n = hits.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                let err = json!({
+                    "error": {
+                        "code": 429,
+                        "message": "RESOURCE_EXHAUSTED: transient probe",
+                        "status": "RESOURCE_EXHAUSTED"
+                    }
+                });
+                let mut resp = Response::new(Body::from(err.to_string()));
+                *resp.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+                return resp;
+            }
+            make_sse_response(&[json!({
+                "response": {
+                    "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "OK"}]}}],
+                    "usageMetadata": {"promptTokenCount": 18_000, "totalTokenCount": 18_010}
+                }
+            })])
+        }
+    })
+    .await;
+
+    let (proxy_url, store, proxy_handle) = start_proxy(
+        upstream_url,
+        vec![
+            make_account("a@gmail.com", "tok-a", "proj-a"),
+            make_account("b@gmail.com", "tok-b", "proj-a"),
+        ],
+        tmp.clone(),
+    )
+    .await;
+
+    let body = serde_json::to_vec(&json!({
+        "project": "proj-a",
+        "model": "gemini-4-carbon-high",
+        "request": { "contents": [{"role": "user", "parts": [{"text": "hi"}]}] }
+    }))
+    .unwrap();
+
+    let resp = reqwest::Client::new()
+        .post(format!(
+            "{proxy_url}/v1internal:streamGenerateContent?alt=sse"
+        ))
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    let text = resp.text().await.unwrap();
+    assert!(text.contains("OK"));
+
+    let calls = log.calls.lock().await;
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].auth.as_deref(), Some("Bearer tok-a"));
+    assert_eq!(calls[1].auth.as_deref(), Some("Bearer tok-a"));
+    assert!(store.read().await.accounts()[0].model_cooldowns.is_empty());
+
+    proxy_handle.abort();
+    up_handle.abort();
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[tokio::test]
+async fn tos_banned_403_disables_whole_account_and_fails_over() {
+    let tmp = std::env::temp_dir().join(format!("agy_proxy_test_{}.json", uuid::Uuid::new_v4()));
+    let (upstream_url, log, up_handle) = start_mock_upstream(|call| async move {
+        if call.auth.as_deref() == Some("Bearer tok-banned") {
+            let err = json!({
+                "error": {
+                    "code": 403,
+                    "message": "This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.",
+                    "status": "PERMISSION_DENIED"
+                }
+            });
+            let mut resp = Response::new(Body::from(err.to_string()));
+            *resp.status_mut() = StatusCode::FORBIDDEN;
+            return resp;
+        }
+        make_sse_response(&[json!({
+            "response": {
+                "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "CLEAN_OK"}]}}],
+                "usageMetadata": {"promptTokenCount": 18_000, "totalTokenCount": 18_010}
+            }
+        })])
+    })
+    .await;
+
+    let (proxy_url, store, proxy_handle) = start_proxy(
+        upstream_url,
+        vec![
+            make_account("banned@gmail.com", "tok-banned", "aicode-consumers"),
+            make_account("ok@gmail.com", "tok-ok", "aicode-consumers"),
+        ],
+        tmp.clone(),
+    )
+    .await;
+
+    let body = serde_json::to_vec(&json!({
+        "project": "aicode-consumers",
+        "model": "gemini-4-carbon-high",
+        "request": { "contents": [{"role": "user", "parts": [{"text": "hi"}]}] }
+    }))
+    .unwrap();
+
+    let resp = reqwest::Client::new()
+        .post(format!(
+            "{proxy_url}/v1internal:streamGenerateContent?alt=sse"
+        ))
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp.text().await.unwrap().contains("CLEAN_OK"));
+    assert!(
+        store.read().await.accounts()[0]
+            .disabled_until_unix
+            .is_some()
+    );
+    let calls = log.calls.lock().await;
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].auth.as_deref(), Some("Bearer tok-banned"));
+    assert_eq!(calls[1].auth.as_deref(), Some("Bearer tok-ok"));
+
+    proxy_handle.abort();
+    up_handle.abort();
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[tokio::test]
+async fn records_passive_usage_and_cools_quota_until_reset() {
+    let tmp = std::env::temp_dir().join(format!("agy_proxy_test_{}.json", uuid::Uuid::new_v4()));
+    let (upstream_url, log, up_handle) = start_mock_upstream(|call| async move {
+        if call.path_and_query.contains("retrieveUserQuotaSummary") {
+            let summary = json!({
+                "groups": [{
+                    "displayName": "Gemini Models",
+                    "buckets": [
+                        {"bucketId": "gemini-5h", "remainingFraction": 0.65, "resetTime": "2099-01-01T00:00:00Z"}
+                    ]
+                }]
+            });
+            let mut resp = Response::new(Body::from(summary.to_string()));
+            *resp.status_mut() = StatusCode::OK;
+            return resp;
+        }
+        if call.auth.as_deref() == Some("Bearer tok-a") {
+            let err = json!({
+                "error": {
+                    "code": 429,
+                    "message": "Individual quota reached. Please upgrade your subscription. Resets in 2h30m.",
+                    "status": "RESOURCE_EXHAUSTED"
+                }
+            });
+            let mut resp = Response::new(Body::from(err.to_string()));
+            *resp.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+            return resp;
+        }
+        make_sse_response(&[json!({
+            "response": {
+                "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "DONE"}]}}],
+                "usageMetadata": {
+                    "promptTokenCount": 12_000,
+                    "cachedContentTokenCount": 4_000,
+                    "candidatesTokenCount": 150,
+                    "thoughtsTokenCount": 300
+                }
+            }
+        })])
+    })
+    .await;
+
+    let (proxy_url, store, proxy_handle) = start_proxy(
+        upstream_url,
+        vec![
+            make_account("a@gmail.com", "tok-a", "aicode-consumers"),
+            make_account("b@gmail.com", "tok-b", "aicode-consumers"),
+        ],
+        tmp.clone(),
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+    // 1. Passive quota summary capture on Account A.
+    let q_resp = client
+        .post(format!("{proxy_url}/v1internal:retrieveUserQuotaSummary"))
+        .body(r#"{"project":"aicode-consumers"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(q_resp.status(), StatusCode::OK);
+
+    // 2. Carbon request hits 429 Individual quota reached on A -> fails over to B and cools Gemini group.
+    let req_body = serde_json::to_vec(&json!({
+        "project": "aicode-consumers",
+        "model": "gemini-4-carbon-high",
+        "request": { "contents": [{"role": "user", "parts": [{"text": "hi"}]}] }
+    }))
+    .unwrap();
+    let g_resp = client
+        .post(format!(
+            "{proxy_url}/v1internal:streamGenerateContent?alt=sse"
+        ))
+        .header("content-type", "application/json")
+        .body(req_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(g_resp.status(), StatusCode::OK);
+    assert!(g_resp.text().await.unwrap().contains("DONE"));
+
+    // 3. Another Gemini model (Hydrogen) must ALSO skip A because group:gemini cooled down until reset.
+    let h_body = serde_json::to_vec(&json!({
+        "project": "aicode-consumers",
+        "model": "gemini-4-hydrogen-high",
+        "request": { "contents": [{"role": "user", "parts": [{"text": "hi"}]}] }
+    }))
+    .unwrap();
+    let h_resp = client
+        .post(format!(
+            "{proxy_url}/v1internal:streamGenerateContent?alt=sse"
+        ))
+        .header("content-type", "application/json")
+        .body(h_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(h_resp.status(), StatusCode::OK);
+    assert!(h_resp.text().await.unwrap().contains("DONE"));
+
+    let calls = log.calls.lock().await;
+    assert_eq!(calls.last().unwrap().auth.as_deref(), Some("Bearer tok-b"));
+    drop(calls);
+
+    // 4. Verify Account B usage totals and Account A group cooldown + quota bucket via /_proxy/status.
+    let status_json: Value = client
+        .get(format!("{proxy_url}/_proxy/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let accs = status_json["accounts"].as_array().unwrap();
+    assert!(
+        accs[0]["status"]
+            .as_str()
+            .unwrap()
+            .contains("group:gemini=")
+    );
+    assert!(
+        accs[0]["quota_line"]
+            .as_str()
+            .unwrap()
+            .contains("gemini-5h=65.0%")
+    );
+    assert_eq!(accs[1]["usage"]["requests"], 2);
+    assert_eq!(accs[1]["usage"]["input_tokens"], 16_000);
+    assert_eq!(accs[1]["usage"]["cached_tokens"], 8_000);
+    assert_eq!(accs[1]["usage"]["output_tokens"], 300);
+    assert_eq!(accs[1]["usage"]["thoughts_tokens"], 600);
+    assert!(
+        store.read().await.accounts()[0]
+            .group_cooldowns
+            .contains_key("gemini")
+    );
+
+    proxy_handle.abort();
+    up_handle.abort();
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[tokio::test]
+async fn returns_error_when_all_accounts_drop_context() {
+    let tmp = std::env::temp_dir().join(format!("agy_proxy_test_{}.json", uuid::Uuid::new_v4()));
+    let (upstream_url, _log, up_handle) = start_mock_upstream(|_call| async move {
+        make_sse_response(&[json!({
+            "response": {
+                "candidates": [{"content": {"parts": [{"text": "这是我们当前对话的起始"}]}}],
+                "usageMetadata": {"promptTokenCount": 18_500, "totalTokenCount": 18_520}
+            }
+        })])
+    })
+    .await;
+
+    let (proxy_url, _store, proxy_handle) = start_proxy(
+        upstream_url,
+        vec![
+            make_account("a@gmail.com", "tok-a", "proj-a"),
+            make_account("b@gmail.com", "tok-b", "proj-b"),
+        ],
+        tmp.clone(),
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!(
+            "{proxy_url}/v1internal:streamGenerateContent?alt=sse"
+        ))
+        .header("content-type", "application/json")
+        .body(large_history_body("proj-a"))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("no eligible account available"));
+    assert!(body.contains("context_loss"));
+
+    proxy_handle.abort();
+    up_handle.abort();
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[tokio::test]
+async fn usage_routes_to_active_model_fill_first_account() {
+    let tmp = std::env::temp_dir().join(format!("agy_proxy_test_{}.json", uuid::Uuid::new_v4()));
+    let (upstream_url, log, up_handle) = start_mock_upstream(|call| async move {
+        if call.path_and_query.contains("retrieveUserQuotaSummary") {
+            let gemini_pct = if call.auth.as_deref() == Some("Bearer tok-a") {
+                0.0
+            } else {
+                0.88
+            };
+            let body = json!({
+                "groups": [
+                    {
+                        "displayName": "Gemini Models",
+                        "buckets": [
+                            {"bucketId": "gemini-5h", "remainingFraction": gemini_pct, "resetTime": "2099-01-01T05:00:00Z"}
+                        ]
+                    },
+                    {
+                        "displayName": "Claude and GPT models",
+                        "buckets": [
+                            {"bucketId": "3p-5h", "remainingFraction": 1.0, "resetTime": "2099-01-01T05:00:00Z"}
+                        ]
+                    }
+                ]
+            });
+            return Response::new(Body::from(body.to_string()));
+        }
+        if call.path_and_query.contains("fetchAvailableModels")
+            || call.path_and_query.contains("retrieveUserQuota")
+        {
+            return Response::new(Body::from(
+                json!({ "ok": true, "auth": call.auth }).to_string(),
+            ));
+        }
+        if call.auth.as_deref() == Some("Bearer tok-a")
+            && std::str::from_utf8(&call.body)
+                .unwrap_or_default()
+                .contains("gemini-4-carbon")
+        {
+            let err = json!({
+                "error": {
+                    "code": 429,
+                    "message": "Individual quota reached for Gemini. Resets in 30m.",
+                    "status": "RESOURCE_EXHAUSTED"
+                }
+            });
+            let mut resp = Response::new(Body::from(err.to_string()));
+            *resp.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+            return resp;
+        }
+        make_sse_response(&[json!({
+            "response": {
+                "candidates": [{"content": {"parts": [{"text": "DONE"}]}}],
+                "usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 10, "totalTokenCount": 110}
+            }
+        })])
+    })
+    .await;
+
+    let (proxy_url, store, proxy_handle) = start_proxy(
+        upstream_url,
+        vec![
+            make_account("a@gmail.com", "tok-a", "proj-a"),
+            make_account("b@gmail.com", "tok-b", "proj-b"),
+        ],
+        tmp.clone(),
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+    // 1. Active Gemini chat hits 429 on Account A and succeeds on Account B.
+    let g_resp = client
+        .post(format!(
+            "{proxy_url}/v1internal:streamGenerateContent?alt=sse"
+        ))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::to_vec(&json!({
+                "project": "proj-a",
+                "model": "gemini-4-carbon-high",
+                "request": { "contents": [{"role": "user", "parts": [{"text": "hi"}]}] }
+            }))
+            .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(g_resp.status(), StatusCode::OK);
+
+    // 2. `/usage` endpoints must follow active model `gemini-4-carbon-high` -> Account B (fill-first eligible),
+    //    NOT Account A whose Gemini quota is exhausted.
+    for ep in [
+        "/v1internal:retrieveUserQuotaSummary",
+        "/v1internal:retrieveUserQuota",
+        "/v1internal:fetchAvailableModels",
+    ] {
+        let resp = client
+            .post(format!("{proxy_url}{ep}"))
+            .header("content-type", "application/json")
+            .body(r#"{"project":"proj-a"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let calls = log.calls.lock().await;
+        let last = calls.last().unwrap();
+        assert_eq!(
+            last.auth.as_deref(),
+            Some("Bearer tok-b"),
+            "endpoint {ep} must route to B"
+        );
+        assert!(
+            std::str::from_utf8(&last.body)
+                .unwrap_or_default()
+                .contains("\"proj-b\"")
+        );
+    }
+
+    // 3. Switching active model to Claude (`3p` group) routes `/usage` back to Account A (eligible for Claude).
+    let c_resp = client
+        .post(format!(
+            "{proxy_url}/v1internal:streamGenerateContent?alt=sse"
+        ))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::to_vec(&json!({
+                "project": "proj-a",
+                "model": "claude-sonnet-5-5",
+                "request": { "contents": [{"role": "user", "parts": [{"text": "hi"}]}] }
+            }))
+            .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(c_resp.status(), StatusCode::OK);
+
+    let q_claude = client
+        .post(format!("{proxy_url}/v1internal:retrieveUserQuotaSummary"))
+        .header("content-type", "application/json")
+        .body(r#"{"project":"proj-a"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(q_claude.status(), StatusCode::OK);
+    assert_eq!(
+        log.calls.lock().await.last().unwrap().auth.as_deref(),
+        Some("Bearer tok-a")
+    );
+
+    // 4. Even if ALL accounts are cooled down for Claude, `/usage` must still return 200 OK instead of 503.
+    {
+        let now = agy_proxy::store::now_unix();
+        let mut s = store.write().await;
+        s.mark_group_cooldown(
+            "a@gmail.com",
+            "3p",
+            std::time::Duration::from_secs(600),
+            "exhausted".to_owned(),
+            now,
+        );
+        s.mark_group_cooldown(
+            "b@gmail.com",
+            "3p",
+            std::time::Duration::from_secs(120),
+            "exhausted".to_owned(),
+            now,
+        );
+    }
+    let q_all_cooled = client
+        .post(format!("{proxy_url}/v1internal:retrieveUserQuotaSummary"))
+        .header("content-type", "application/json")
+        .body(r#"{"project":"proj-a"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(q_all_cooled.status(), StatusCode::OK);
+    assert_eq!(
+        log.calls.lock().await.last().unwrap().auth.as_deref(),
+        Some("Bearer tok-b"),
+        "when all accounts are cooled down, /usage should pick earliest-resetting account B"
+    );
+
+    proxy_handle.abort();
+    up_handle.abort();
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[tokio::test]
+async fn catches_mid_session_context_regression_above_static_floor() {
+    let tmp = std::env::temp_dir().join(format!("agy_proxy_test_{}.json", uuid::Uuid::new_v4()));
+    let turn_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let tc_clone = Arc::clone(&turn_counter);
+    let (upstream_url, log, up_handle) = start_mock_upstream(move |call| {
+        let tc = Arc::clone(&tc_clone);
+        async move {
+            let n = tc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let prompt_tokens = if n == 0 {
+                285_000
+            } else if call.auth.as_deref() == Some("Bearer tok-a") {
+                // Above static floor (~12k) yet regressed steeply from 285k -> 110k!
+                110_000
+            } else {
+                295_000
+            };
+            make_sse_response(&[json!({
+                "response": {
+                    "candidates": [{"content": {"parts": [{"text": format!("TURN_{n}")}]}}],
+                    "usageMetadata": {
+                        "promptTokenCount": prompt_tokens,
+                        "candidatesTokenCount": 50,
+                        "totalTokenCount": prompt_tokens + 50
+                    }
+                }
+            })])
+        }
+    })
+    .await;
+
+    let (proxy_url, store, proxy_handle) = start_proxy(
+        upstream_url,
+        vec![
+            make_account("a@gmail.com", "tok-a", "proj-a"),
+            make_account("b@gmail.com", "tok-b", "proj-b"),
+        ],
+        tmp.clone(),
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+    let turn1 = serde_json::to_vec(&json!({
+        "project": "proj-a",
+        "model": "gemini-4-carbon-high",
+        "request": { "contents": [
+            {"role": "user", "parts": [{"text": "regression-root-msg"}]},
+            {"role": "model", "parts": [{"text": "ok"}]},
+            {"role": "user", "parts": [{"text": "x".repeat(40_000)}]}
+        ]}
+    }))
+    .unwrap();
+    let r1 = client
+        .post(format!(
+            "{proxy_url}/v1internal:streamGenerateContent?alt=sse"
+        ))
+        .header("content-type", "application/json")
+        .body(turn1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    let _ = r1.text().await.unwrap();
+
+    // Turn 2 grows monotonically in bytes & turns, so A returning 110k (below 285k * 0.72) must trigger failover to B.
+    let turn2 = serde_json::to_vec(&json!({
+        "project": "proj-a",
+        "model": "gemini-4-carbon-high",
+        "request": { "contents": [
+            {"role": "user", "parts": [{"text": "regression-root-msg"}]},
+            {"role": "model", "parts": [{"text": "ok"}]},
+            {"role": "user", "parts": [{"text": "x".repeat(40_000)}]},
+            {"role": "model", "parts": [{"text": "TURN_0"}]},
+            {"role": "user", "parts": [{"text": "y".repeat(2_000)}]}
+        ]}
+    }))
+    .unwrap();
+    let r2 = client
+        .post(format!(
+            "{proxy_url}/v1internal:streamGenerateContent?alt=sse"
+        ))
+        .header("content-type", "application/json")
+        .body(turn2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    let r2_body = r2.text().await.unwrap();
+    assert!(r2_body.contains("TURN_2"));
+    assert!(!r2_body.contains("TURN_1"));
+
+    {
+        let st = store.read().await;
+        assert_eq!(
+            st.accounts()[0].disabled_kind,
+            Some(DisableKind::ContextLoss)
+        );
+        assert!(st.accounts()[0].pending_recovery_test);
+    }
+    let calls = log.calls.lock().await;
+    assert_eq!(calls.last().unwrap().auth.as_deref(), Some("Bearer tok-b"));
+
+    proxy_handle.abort();
+    up_handle.abort();
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[tokio::test]
+async fn graceful_shutdown_drains_inflight_sse_and_stops_new_accepts() {
+    let tmp = std::env::temp_dir().join(format!("agy_proxy_test_{}.json", uuid::Uuid::new_v4()));
+    let (chunk1_tx, chunk1_rx) = tokio::sync::oneshot::channel::<()>();
+    let chunk1_tx = Arc::new(Mutex::new(Some(chunk1_tx)));
+
+    let listener_up = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = listener_up.local_addr().unwrap();
+    let up_app = Router::new().fallback(post(move || {
+        let tx = Arc::clone(&chunk1_tx);
+        async move {
+            let stream = futures::stream::once(async move {
+                if let Some(ch) = tx.lock().await.take() {
+                    let _ = ch.send(());
+                }
+                Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(
+                    "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"PART1\"}]}}]}}\n\n",
+                ))
+            })
+            .chain(futures::stream::once(async {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(
+                    "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"PART2\"}]}}],\"usageMetadata\":{\"promptTokenCount\":500,\"candidatesTokenCount\":10,\"totalTokenCount\":510}}}\n\n",
+                ))
+            }));
+            let mut resp = Response::new(Body::from_stream(stream));
+            resp.headers_mut().insert(
+                "content-type",
+                "text/event-stream".parse().unwrap(),
+            );
+            resp
+        }
+    }));
+    let up_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener_up, up_app).await;
+    });
+
+    let store = Arc::new(RwLock::new(AccountStore::new(
+        tmp.clone(),
+        vec![make_account("a@gmail.com", "tok-a", "proj-a")],
+    )));
+    let (control, mut shutdown_rx) = ControlHandles::new();
+    let app_state = test_app_state(
+        format!("http://{up_addr}"),
+        "agy".to_owned(),
+        Arc::clone(&store),
+        control.clone(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        axum::serve(listener, build_router(app_state))
+            .with_graceful_shutdown(async move {
+                while shutdown_rx.borrow().is_none() {
+                    if shutdown_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let inflight_fut = tokio::spawn(async move {
+        let resp = client
+            .post(format!(
+                "http://{proxy_addr}/v1internal:streamGenerateContent?alt=sse"
+            ))
+            .body(r#"{"model":"gemini-4-carbon-high","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        resp.text().await.unwrap()
+    });
+
+    // Wait until SSE chunk 1 has arrived from upstream, then trigger graceful shutdown.
+    chunk1_rx.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    control.request_shutdown(ShutdownMode::Stop);
+
+    // New connections must no longer be accepted once shutdown starts.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let new_conn = reqwest::Client::new()
+        .get(format!("http://{proxy_addr}/_proxy/status"))
+        .timeout(Duration::from_millis(500))
+        .send()
+        .await;
+    assert!(
+        new_conn.is_err(),
+        "listener should be closed immediately on shutdown"
+    );
+
+    // In-flight SSE stream must finish receiving PART2 cleanly before server exits!
+    let full_body = inflight_fut.await.unwrap();
+    assert!(full_body.contains("PART1"));
+    assert!(full_body.contains("PART2"));
+    server_handle.await.unwrap();
+
+    up_handle.abort();
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[tokio::test]
+async fn recovery_test_gates_anomaly_and_banned_stays_permanent() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = std::env::temp_dir().join(format!("agy_proxy_test_{}.json", uuid::Uuid::new_v4()));
+    let mock_agy = std::env::temp_dir().join(format!("mock_agy_{}.py", uuid::Uuid::new_v4()));
+    std::fs::write(
+        &mock_agy,
+        r#"#!/usr/bin/env python3
+import json, os, sys, urllib.request
+args = sys.argv[1:]
+model = args[args.index("--model") + 1]
+prompt = args[args.index("-p") + 1]
+url = os.environ["CLOUD_CODE_URL"].rstrip("/") + "/v1internal:streamGenerateContent?alt=sse"
+payload = json.dumps({
+    "project": "proj-a",
+    "model": model,
+    "request": {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
+}).encode()
+req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json", "User-Agent": "mock-agy/1.0"})
+with urllib.request.urlopen(req, timeout=10) as r:
+    raw = r.read().decode()
+text = ""
+for line in raw.splitlines():
+    if line.startswith("data:"):
+        obj = json.loads(line[5:].strip())
+        for c in obj.get("response", {}).get("candidates", []):
+            for p in c.get("content", {}).get("parts", []):
+                text += p.get("text", "")
+print(json.dumps({"result": text}))
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let attempt = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let attempt_clone = Arc::clone(&attempt);
+    let (upstream_url, _log, up_handle) = start_mock_upstream(move |call| {
+        let at = Arc::clone(&attempt_clone);
+        async move {
+            let n = at.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(call.auth.as_deref(), Some("Bearer tok-anomaly"));
+            let body_text = std::str::from_utf8(&call.body).unwrap_or_default();
+            let tail_nonce = body_text
+                .split("TAIL_CHECK:")
+                .nth(1)
+                .map(|s| {
+                    s.chars()
+                        .take_while(|c| c.is_ascii_alphanumeric())
+                        .collect::<String>()
+                })
+                .unwrap_or_default();
+            if n == 0 {
+                // First recovery attempt fails world-knowledge (`reactive_crate: "unknown"`), even with valid tail_marker.
+                let ans = json!({
+                    "known": true,
+                    "reactive_crate": "unknown",
+                    "author_github": "unknown",
+                    "tail_marker": tail_nonce,
+                    "summary": "uncertain"
+                })
+                .to_string();
+                make_sse_response(&[json!({
+                    "response": {
+                        "candidates": [{"content": {"parts": [{"text": ans}]}}],
+                        "usageMetadata": {"promptTokenCount": 200_000, "candidatesTokenCount": 12, "totalTokenCount": 200_012}
+                    }
+                })])
+            } else {
+                // Second recovery attempt passes deep token count (>=135k), tail_marker, and WaterUI facts (`nami`, `lexoliu`).
+                let ans = json!({
+                    "known": true,
+                    "reactive_crate": "nami",
+                    "author_github": "lexoliu",
+                    "tail_marker": tail_nonce,
+                    "summary": "Rust GUI framework by lexoliu using nami"
+                })
+                .to_string();
+                make_sse_response(&[json!({
+                    "response": {
+                        "candidates": [{"content": {"parts": [{"text": ans}]}}],
+                        "usageMetadata": {"promptTokenCount": 205_000, "candidatesTokenCount": 20, "totalTokenCount": 205_020}
+                    }
+                })])
+            }
+        }
+    })
+    .await;
+
+    let mut store_init = AccountStore::new(
+        tmp.clone(),
+        vec![
+            make_account("banned@gmail.com", "tok-banned", "proj-ban"),
+            make_account("anomaly@gmail.com", "tok-anomaly", "proj-anom"),
+            make_account("ok@gmail.com", "tok-ok", "proj-ok"),
+        ],
+    );
+    let now = agy_proxy::store::now_unix();
+    store_init
+        .disable_account(
+            "banned@gmail.com",
+            DisableKind::Banned,
+            Duration::ZERO,
+            "ToS disabled".to_owned(),
+            now,
+        )
+        .unwrap();
+    store_init
+        .disable_account(
+            "anomaly@gmail.com",
+            DisableKind::ContextLoss,
+            Duration::from_secs(1),
+            "dropped context".to_owned(),
+            now.saturating_sub(10),
+        )
+        .unwrap();
+
+    let store = Arc::new(RwLock::new(store_init));
+    let state = test_app_state(
+        upstream_url,
+        mock_agy.to_string_lossy().into_owned(),
+        Arc::clone(&store),
+        ControlHandles::default(),
+    );
+
+    // 1. Recovery verifier runs on expired anomaly (never on banned): fails world knowledge (`known=false`) -> stays excluded.
+    run_recovery_verifier_once(&state).await;
+    {
+        let mut s = store.write().await;
+        assert_eq!(s.accounts()[0].disabled_kind, Some(DisableKind::Banned));
+        assert_eq!(
+            s.accounts()[1].disabled_kind,
+            Some(DisableKind::ContextLoss)
+        );
+        assert!(s.accounts()[1].pending_recovery_test);
+        assert_eq!(
+            s.select_fill_first(None, &std::collections::HashSet::new(), now + 100)
+                .unwrap()
+                .email,
+            "ok@gmail.com"
+        );
+        // Simulate cooldown expiry for second attempt.
+        s.disable_account(
+            "anomaly@gmail.com",
+            DisableKind::ContextLoss,
+            Duration::from_secs(1),
+            "re-expired".to_owned(),
+            now.saturating_sub(10),
+        )
+        .unwrap();
+    }
+
+    // 2. Second recovery check passes -> anomaly@gmail.com restored ahead of ok@gmail.com, while banned remains BANNED.
+    run_recovery_verifier_once(&state).await;
+    {
+        let mut s = store.write().await;
+        assert!(!s.accounts()[1].pending_recovery_test);
+        assert_eq!(s.accounts()[1].disabled_kind, None);
+        assert_eq!(
+            s.select_fill_first(None, &std::collections::HashSet::new(), now + 100)
+                .unwrap()
+                .email,
+            "anomaly@gmail.com"
+        );
+        assert!(
+            s.accounts()[0]
+                .status_summary_at(now + 100)
+                .starts_with("BANNED (permanent:")
+        );
+    }
+
+    up_handle.abort();
+    let _ = std::fs::remove_file(&mock_agy);
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[tokio::test]
+async fn refresh_endpoint_replays_agy_usage_per_account_and_updates_quotas() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = std::env::temp_dir().join(format!("agy_proxy_test_{}.json", uuid::Uuid::new_v4()));
+    let mock_agy = std::env::temp_dir().join(format!("mock_agy_usage_{}.py", uuid::Uuid::new_v4()));
+    std::fs::write(
+        &mock_agy,
+        r#"#!/usr/bin/env python3
+import json, os, sys, urllib.request
+args = sys.argv[1:]
+assert "-p" in args and args[args.index("-p") + 1] == "/usage", args
+assert "--disable-slash-commands" not in args, args
+base = os.environ["CLOUD_CODE_URL"].rstrip("/")
+for ep in ("/v1internal:loadCodeAssist", "/v1internal:retrieveUserQuotaSummary"):
+    req = urllib.request.Request(
+        base + ep,
+        data=b"{}",
+        headers={"Content-Type": "application/json", "User-Agent": "mock-agy/1.0"},
+    )
+    with urllib.request.urlopen(req, timeout=10) as r:
+        r.read()
+print("quota loaded")
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (upstream_url, _log, up_handle) = start_mock_upstream(|call| async move {
+        if call.path_and_query.contains("loadCodeAssist") {
+            let proj = if call.auth.as_deref() == Some("Bearer tok-a") {
+                "proj-a-live"
+            } else {
+                "proj-b-live"
+            };
+            return Response::new(Body::from(
+                json!({ "cloudaicompanionProject": { "id": proj } }).to_string(),
+            ));
+        }
+        if call.path_and_query.contains("retrieveUserQuotaSummary") {
+            let body = if call.auth.as_deref() == Some("Bearer tok-a") {
+                json!({
+                    "groups": [
+                        {
+                            "displayName": "Gemini Models",
+                            "buckets": [
+                                {"bucketId": "gemini-5h", "remainingFraction": 0.0, "resetTime": "2099-01-01T05:00:00Z"}
+                            ]
+                        },
+                        {
+                            "displayName": "Claude and GPT models",
+                            "buckets": [
+                                {"bucketId": "3p-weekly", "remainingFraction": 0.85, "resetTime": "2099-01-02T05:00:00Z"}
+                            ]
+                        }
+                    ]
+                })
+            } else {
+                json!({
+                    "groups": [
+                        {
+                            "displayName": "Gemini Models",
+                            "buckets": [
+                                {"bucketId": "gemini-weekly", "remainingFraction": 0.92, "resetTime": "2099-01-02T05:00:00Z"}
+                            ]
+                        }
+                    ]
+                })
+            };
+            return Response::new(Body::from(body.to_string()));
+        }
+        Response::new(Body::from("{}"))
+    })
+    .await;
+
+    let mut store_init = AccountStore::new(
+        tmp.clone(),
+        vec![
+            make_account("a@gmail.com", "tok-a", "proj-a"),
+            make_account("b@gmail.com", "tok-b", "proj-b"),
+        ],
+    );
+    let now = agy_proxy::store::now_unix();
+    store_init
+        .disable_account(
+            "b@gmail.com",
+            DisableKind::ContextLoss,
+            Duration::from_secs(3_600),
+            "context anomaly".to_owned(),
+            now,
+        )
+        .unwrap();
+
+    let store = Arc::new(RwLock::new(store_init));
+    let state = test_app_state(
+        upstream_url,
+        mock_agy.to_string_lossy().into_owned(),
+        Arc::clone(&store),
+        ControlHandles::default(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(state)).await;
+    });
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{addr}/_proxy/accounts/refresh"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let payload: Value = resp.json().await.unwrap();
+    assert_eq!(payload["refresh_warnings"].as_array().unwrap().len(), 0);
+
+    let items = payload["accounts"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["project_id"], "proj-a-live");
+    assert_eq!(items[1]["project_id"], "proj-b-live");
+    assert_eq!(items[0]["quota_buckets"].as_array().unwrap().len(), 2);
+    assert_eq!(items[1]["quota_buckets"].as_array().unwrap().len(), 1);
+    assert_eq!(items[1]["disabled_kind"], "context_loss");
+    assert!(
+        items[0]["status"]
+            .as_str()
+            .unwrap()
+            .starts_with("QUOTA_COOLDOWN"),
+        "0% gemini bucket should place gemini group into cooldown: {}",
+        items[0]["status"]
+    );
+
+    server_handle.abort();
+    up_handle.abort();
+    let _ = std::fs::remove_file(&mock_agy);
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[tokio::test]
+async fn live_upsert_promote_and_remove_persist_across_refresh() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = std::env::temp_dir().join(format!("agy_proxy_test_{}.json", uuid::Uuid::new_v4()));
+    let mock_agy = std::env::temp_dir().join(format!("mock_agy_live_{}.py", uuid::Uuid::new_v4()));
+    std::fs::write(
+        &mock_agy,
+        r#"#!/usr/bin/env python3
+import os, urllib.request
+base = os.environ["CLOUD_CODE_URL"].rstrip("/")
+req = urllib.request.Request(
+    base + "/v1internal:retrieveUserQuotaSummary",
+    data=b"{}",
+    headers={"Content-Type": "application/json"},
+)
+with urllib.request.urlopen(req, timeout=10) as r:
+    r.read()
+print("ok")
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (upstream_url, _log, up_handle) = start_mock_upstream(|call| async move {
+        if call.path_and_query.contains("retrieveUserQuotaSummary") {
+            let frac = if call.auth.as_deref() == Some("Bearer tok-new") {
+                0.75
+            } else {
+                0.90
+            };
+            return Response::new(Body::from(
+                json!({
+                    "groups": [{
+                        "displayName": "Gemini Models",
+                        "buckets": [{
+                            "bucketId": "gemini-weekly",
+                            "remainingFraction": frac,
+                            "resetTime": "2099-01-02T05:00:00Z"
+                        }]
+                    }]
+                })
+                .to_string(),
+            ));
+        }
+        Response::new(Body::from("{}"))
+    })
+    .await;
+
+    let store_init = AccountStore::new(
+        tmp.clone(),
+        vec![make_account("a@gmail.com", "tok-a", "proj-a")],
+    );
+    store_init.save().await.unwrap();
+
+    let store = Arc::new(RwLock::new(store_init));
+    let state = test_app_state(
+        upstream_url,
+        mock_agy.to_string_lossy().into_owned(),
+        Arc::clone(&store),
+        ControlHandles::default(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(state)).await;
+    });
+
+    let client = reqwest::Client::new();
+    let new_account = make_account("new@gmail.com", "tok-new", "proj-new");
+    let upsert_resp = client
+        .post(format!("http://{addr}/_proxy/accounts/upsert"))
+        .json(&new_account)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upsert_resp.status(), StatusCode::OK);
+    let upsert_json: Value = upsert_resp.json().await.unwrap();
+    assert_eq!(upsert_json["index"], 1);
+    assert_eq!(upsert_json["email"], "new@gmail.com");
+
+    // Subsequent `/refresh` must retain `new@gmail.com` in memory and on disk instead of wiping it.
+    let refresh_resp = client
+        .post(format!("http://{addr}/_proxy/accounts/refresh"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refresh_resp.status(), StatusCode::OK);
+    let refresh_json: Value = refresh_resp.json().await.unwrap();
+    let accounts = refresh_json["accounts"].as_array().unwrap();
+    assert_eq!(accounts.len(), 2);
+    assert_eq!(accounts[1]["email"], "new@gmail.com");
+    assert_eq!(accounts[1]["quota_buckets"][0]["remaining_fraction"], 0.75);
+
+    let reloaded = AccountStore::load(tmp.clone()).await.unwrap();
+    assert_eq!(reloaded.accounts().len(), 2);
+    assert_eq!(reloaded.accounts()[1].email, "new@gmail.com");
+
+    // Promote `new@gmail.com` to index 0, then remove `a@gmail.com`.
+    let promote_resp = client
+        .post(format!(
+            "http://{addr}/_proxy/accounts/new@gmail.com/promote"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(promote_resp.status(), StatusCode::OK);
+
+    let after_promote = AccountStore::load(tmp.clone()).await.unwrap();
+    assert_eq!(after_promote.accounts()[0].email, "new@gmail.com");
+
+    let remove_resp = client
+        .post(format!("http://{addr}/_proxy/accounts/a@gmail.com/remove"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(remove_resp.status(), StatusCode::OK);
+
+    let after_remove = AccountStore::load(tmp.clone()).await.unwrap();
+    assert_eq!(after_remove.accounts().len(), 1);
+    assert_eq!(after_remove.accounts()[0].email, "new@gmail.com");
+
+    server_handle.abort();
+    up_handle.abort();
+    let _ = std::fs::remove_file(&mock_agy);
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[tokio::test]
+async fn refresh_marks_ineligible_account_needs_verification_and_clears_once_verified() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = std::env::temp_dir().join(format!("agy_proxy_test_{}.json", uuid::Uuid::new_v4()));
+    let mock_agy = std::env::temp_dir().join(format!("mock_agy_verif_{}.py", uuid::Uuid::new_v4()));
+    std::fs::write(
+        &mock_agy,
+        r#"#!/usr/bin/env python3
+import json, os, sys, urllib.request
+base = os.environ["CLOUD_CODE_URL"].rstrip("/")
+req = urllib.request.Request(
+    base + "/v1internal:loadCodeAssist",
+    data=b"{}",
+    headers={"Content-Type": "application/json"},
+)
+with urllib.request.urlopen(req, timeout=10) as r:
+    lca = json.loads(r.read().decode())
+if "currentTier" not in lca and lca.get("ineligibleTiers"):
+    url = lca["ineligibleTiers"][0]["validationUrl"]
+    sys.stderr.write(
+        "error: Eligibility check failed: Your current account is not eligible for Antigravity. Verify your account to continue.\n\n"
+        f"Please verify your account in your browser to continue:\n{url}\n"
+    )
+    sys.exit(1)
+req2 = urllib.request.Request(
+    base + "/v1internal:retrieveUserQuotaSummary",
+    data=b"{}",
+    headers={"Content-Type": "application/json"},
+)
+with urllib.request.urlopen(req2, timeout=10) as r:
+    r.read()
+print("ok")
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let verified_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let vf_clone = Arc::clone(&verified_flag);
+    let (upstream_url, _log, up_handle) = start_mock_upstream(move |call| {
+        let verified = vf_clone.load(std::sync::atomic::Ordering::SeqCst);
+        async move {
+            if call.path_and_query.contains("loadCodeAssist") {
+                if call.auth.as_deref() == Some("Bearer tok-unverified") && !verified {
+                    return Response::new(Body::from(
+                        json!({
+                            "ineligibleTiers": [{
+                                "reasonCode": "INELIGIBLE",
+                                "reasonMessage": "Verify your account to continue",
+                                "validationUrl": "https://accounts.google.com/v3/signin/continue?plt=abc123"
+                            }]
+                        })
+                        .to_string(),
+                    ));
+                }
+                return Response::new(Body::from(
+                    json!({
+                        "currentTier": {"id": "free-tier"},
+                        "cloudaicompanionProject": {"id": "proj-v"}
+                    })
+                    .to_string(),
+                ));
+            }
+            if call.path_and_query.contains("retrieveUserQuotaSummary") {
+                return Response::new(Body::from(
+                    json!({
+                        "groups": [{
+                            "displayName": "Gemini Models",
+                            "buckets": [{
+                                "bucketId": "gemini-weekly",
+                                "remainingFraction": 1.0,
+                                "resetTime": "2099-01-02T05:00:00Z"
+                            }]
+                        }]
+                    })
+                    .to_string(),
+                ));
+            }
+            Response::new(Body::from("{}"))
+        }
+    })
+    .await;
+
+    let store = Arc::new(RwLock::new(AccountStore::new(
+        tmp.clone(),
+        vec![
+            make_account("unverified@gmail.com", "tok-unverified", "proj-v"),
+            make_account("ok@gmail.com", "tok-ok", "proj-ok"),
+        ],
+    )));
+    let state = test_app_state(
+        upstream_url,
+        mock_agy.to_string_lossy().into_owned(),
+        Arc::clone(&store),
+        ControlHandles::default(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(state)).await;
+    });
+
+    let client = reqwest::Client::new();
+    // 1. Before browser verification: silent warning list stays clean, account marked NEEDS_VERIFICATION with URL.
+    let resp1: Value = client
+        .post(format!("http://{addr}/_proxy/accounts/refresh"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resp1["refresh_warnings"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        resp1["accounts"][0]["disabled_kind"],
+        "verification_required"
+    );
+    assert_eq!(
+        resp1["accounts"][0]["status"],
+        "NEEDS_VERIFICATION (verify in browser: https://accounts.google.com/v3/signin/continue?plt=abc123)"
+    );
+    assert_eq!(
+        store
+            .write()
+            .await
+            .select_fill_first(
+                None,
+                &std::collections::HashSet::new(),
+                agy_proxy::store::now_unix()
+            )
+            .unwrap()
+            .email,
+        "ok@gmail.com"
+    );
+
+    // 2. After user completes browser verification: next `/refresh` restores READY with quota buckets.
+    verified_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    let resp2: Value = client
+        .post(format!("http://{addr}/_proxy/accounts/refresh"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resp2["accounts"][0]["status"], "READY");
+    assert_eq!(resp2["accounts"][0]["disabled_kind"], Value::Null);
+    assert_eq!(
+        resp2["accounts"][0]["quota_buckets"][0]["remaining_fraction"],
+        1.0
+    );
+
+    server_handle.abort();
+    up_handle.abort();
+    let _ = std::fs::remove_file(&mock_agy);
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[tokio::test]
+async fn network_outage_holds_sse_with_keepalive_and_recovers_without_cooling_accounts() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = std::env::temp_dir().join(format!("agy_proxy_test_{}.json", uuid::Uuid::new_v4()));
+    let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = reserved.local_addr().unwrap();
+    drop(reserved); // Upstream is completely offline (`ECONNREFUSED`) at start.
+
+    let (proxy_url, store, proxy_handle) = start_proxy(
+        format!("http://{upstream_addr}"),
+        vec![
+            make_account("a@gmail.com", "tok-a", "proj-a"),
+            make_account("b@gmail.com", "tok-b", "proj-b"),
+        ],
+        tmp.clone(),
+    )
+    .await;
+
+    // Delayed upstream comes back online after 150ms, emits one transient 502, then succeeds.
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_cb = Arc::clone(&hits);
+    let up_handle = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let listener = TcpListener::bind(upstream_addr).await.unwrap();
+        let app = Router::new().fallback(post(move |req: Request| {
+            let hits = Arc::clone(&hits_cb);
+            async move {
+                let pq = req
+                    .uri()
+                    .path_and_query()
+                    .map(|p| p.as_str().to_owned())
+                    .unwrap_or_default();
+                let auth = req
+                    .headers()
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned();
+                assert_eq!(
+                    auth, "Bearer tok-a",
+                    "outage must not poison or skip fill-first account [0]"
+                );
+                let n = hits.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    let mut gw = Response::new(Body::from("upstream gateway rebooting"));
+                    *gw.status_mut() = StatusCode::BAD_GATEWAY;
+                    return gw;
+                }
+                if pq.contains("loadCodeAssist") {
+                    return Response::new(Body::from(
+                        json!({"currentTier":{"id":"free-tier"},"cloudaicompanionProject":"proj-a"})
+                            .to_string(),
+                    ));
+                }
+                make_sse_response(&[json!({
+                    "response": {
+                        "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "RECOVERED_AFTER_BUS_OUTAGE"}]}}],
+                        "usageMetadata": {"promptTokenCount": 14_000, "candidatesTokenCount": 12, "totalTokenCount": 14_012}
+                    }
+                })])
+            }
+        }));
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::new();
+    let sse_fut = client
+        .post(format!(
+            "{proxy_url}/v1internal:streamGenerateContent?alt=sse"
+        ))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::to_vec(&json!({
+                "project": "proj-a",
+                "model": "gemini-4-carbon-high",
+                "request": { "contents": [{"role": "user", "parts": [{"text": "continue work"}]}] }
+            }))
+            .unwrap(),
+        )
+        .send();
+    let meta_fut = client
+        .post(format!("{proxy_url}/v1internal:loadCodeAssist"))
+        .header("content-type", "application/json")
+        .body("{}")
+        .send();
+
+    let (sse_resp, meta_resp) = tokio::join!(sse_fut, meta_fut);
+    let sse_resp = sse_resp.unwrap();
+    let meta_resp = meta_resp.unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    // Non-SSE requests return prompt retryable 503 + Retry-After instead of stalling into a timeout.
+    assert_eq!(meta_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        meta_resp
+            .headers()
+            .get(http::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()),
+        Some("15")
+    );
+    let meta_json: Value = meta_resp.json().await.unwrap();
+    assert_eq!(meta_json["error"]["status"], "UNAVAILABLE");
+    assert_eq!(meta_json["error"]["details"][0]["retryDelay"], "15s");
+
+    let sse_body = sse_resp.text().await.unwrap();
+    assert!(
+        sse_body.contains(": keepalive\n\n"),
+        "expected SSE keepalive heartbeat during outage, got: {sse_body}"
+    );
+    assert!(
+        sse_body.contains("RECOVERED_AFTER_BUS_OUTAGE"),
+        "expected recovered SSE payload, got: {sse_body}"
+    );
+
+    let s = store.read().await;
+    assert!(s.accounts()[0].global_cooldown.is_none());
+    assert!(s.accounts()[0].model_cooldowns.is_empty());
+    assert_eq!(s.accounts()[0].usage.requests, 1);
+
+    proxy_handle.abort();
+    up_handle.abort();
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[tokio::test]
+async fn enable_endpoint_clears_quota_cooldown_by_default() {
+    let tmp = std::env::temp_dir().join(format!("agy_proxy_test_{}.json", uuid::Uuid::new_v4()));
+    let (up_url, _log, up_handle) = start_mock_upstream(|_call| async {
+        axum::response::IntoResponse::into_response((
+            StatusCode::OK,
+            [("content-type", "application/json")],
+            r#"{"currentTier":{"id":"PRO"}}"#,
+        ))
+    })
+    .await;
+
+    let mut acc_a = make_account("a@gmail.com", "tok-a", "proj-a");
+    acc_a.group_cooldowns.insert(
+        "gemini".to_owned(),
+        agy_proxy::store::CooldownInfo {
+            until_unix: u64::MAX / 2,
+            reason: "gemini-weekly remaining=0%".to_owned(),
+        },
+    );
+    let acc_b = make_account("b@gmail.com", "tok-b", "proj-b");
+
+    let (proxy_url, store, proxy_handle) =
+        start_proxy(up_url, vec![acc_a, acc_b], tmp.clone()).await;
+    let client = reqwest::Client::new();
+
+    // Default POST /enable clears quota cooldowns so Account A becomes READY.
+    let en = client
+        .post(format!("{proxy_url}/_proxy/accounts/a@gmail.com/enable"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(en.status(), StatusCode::OK);
+
+    {
+        let st = store.read().await;
+        assert!(st.accounts()[0].group_cooldowns.is_empty());
+        assert_eq!(st.accounts()[0].status_summary_at(1_000_000), "READY");
+    }
+
+    proxy_handle.abort();
+    up_handle.abort();
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[tokio::test]
+async fn auto_refresh_triggers_only_on_real_request_and_warms_idle_eligible_accounts() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = std::env::temp_dir().join(format!("agy_proxy_test_{}.json", uuid::Uuid::new_v4()));
+    let mock_agy =
+        std::env::temp_dir().join(format!("mock_agy_warmup_{}.py", uuid::Uuid::new_v4()));
+    std::fs::write(
+        &mock_agy,
+        r#"#!/usr/bin/env python3
+import json, os, sys, urllib.request
+args = sys.argv[1:]
+base = os.environ["CLOUD_CODE_URL"].rstrip("/")
+prompt = args[args.index("-p") + 1]
+if prompt == "/usage":
+    req = urllib.request.Request(
+        base + "/v1internal:retrieveUserQuotaSummary",
+        data=b"{}",
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=10) as r:
+        r.read()
+    print("usage ok")
+else:
+    model = args[args.index("--model") + 1]
+    payload = json.dumps({
+        "project": "proj-default",
+        "model": model,
+        "request": {
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "tools": [{"functionDeclarations": [{"name": "shell"}]}],
+            "toolConfig": {"functionCallingConfig": {"mode": "AUTO"}}
+        }
+    }).encode()
+    req = urllib.request.Request(
+        base + "/v1internal:streamGenerateContent?alt=sse",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=10) as r:
+        r.read()
+    print("OK")
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let warmed_tokens = Arc::new(Mutex::new(Vec::<(String, String, bool)>::new()));
+    let warmed_cb = Arc::clone(&warmed_tokens);
+    let now = agy_proxy::store::now_unix();
+    let (upstream_url, _log, up_handle) = start_mock_upstream(move |call| {
+        let warmed = Arc::clone(&warmed_cb);
+        async move {
+            let auth = call.auth.clone().unwrap_or_default();
+            if call.path_and_query.contains("retrieveUserQuotaSummary") {
+                let list = warmed.lock().await;
+                let gemini_warmed = list
+                    .iter()
+                    .any(|(a, m, _)| a == &auth && agy_proxy::store::model_quota_group(m) == "gemini");
+                let tp_warmed = list
+                    .iter()
+                    .any(|(a, m, _)| a == &auth && agy_proxy::store::model_quota_group(m) == "3p");
+                let gemini_frac = if gemini_warmed { 0.99 } else { 1.0 };
+                let tp_frac = if tp_warmed { 0.99 } else { 1.0 };
+                return Response::new(Body::from(
+                    json!({
+                        "groups": [
+                            {
+                                "displayName": "Gemini Models",
+                                "buckets": [
+                                    {"bucketId": "gemini-weekly", "remainingFraction": 1.0, "resetTime": "2099-01-07T00:00:00Z"},
+                                    {"bucketId": "gemini-5h", "remainingFraction": gemini_frac, "resetTime": "2099-01-01T05:00:00Z"}
+                                ]
+                            },
+                            {
+                                "displayName": "Claude and GPT models",
+                                "buckets": [
+                                    {"bucketId": "3p-weekly", "remainingFraction": 1.0, "resetTime": "2099-01-07T00:00:00Z"},
+                                    {"bucketId": "3p-5h", "remainingFraction": tp_frac, "resetTime": "2099-01-01T05:00:00Z"}
+                                ]
+                            }
+                        ]
+                    })
+                    .to_string(),
+                ));
+            }
+            if call.path_and_query.contains("streamGenerateContent") {
+                let parsed: Value = serde_json::from_slice(&call.body).unwrap_or(Value::Null);
+                let model = parsed
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                let had_tools = parsed
+                    .get("request")
+                    .and_then(|r| r.get("tools"))
+                    .is_some();
+                if auth != "Bearer tok-a" {
+                    warmed.lock().await.push((auth, model, had_tools));
+                }
+                return make_sse_response(&[json!({
+                    "response": {
+                        "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "OK"}]}}],
+                        "usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 2, "totalTokenCount": 52}
+                    }
+                })]);
+            }
+            Response::new(Body::from("{}"))
+        }
+    })
+    .await;
+
+    let mut store_init = AccountStore::new(
+        tmp.clone(),
+        vec![
+            make_account("a@gmail.com", "tok-a", "proj-a"),
+            make_account("idle@gmail.com", "tok-idle", "proj-idle"),
+            make_account("ticking@gmail.com", "tok-tick", "proj-tick"),
+            make_account("banned@gmail.com", "tok-banned", "proj-ban"),
+            make_account("weekly0@gmail.com", "tok-w0", "proj-w0"),
+        ],
+    );
+    // Idle account has fresh 100% + rolling +5h bucket.
+    store_init.update_quota_buckets(
+        "idle@gmail.com",
+        vec![
+            agy_proxy::store::QuotaBucket {
+                bucket_id: "gemini-weekly".to_owned(),
+                group_name: "Gemini Models".to_owned(),
+                remaining_fraction: 1.0,
+                reset_at_unix: Some(now + 604_800),
+                updated_at_unix: now,
+            },
+            agy_proxy::store::QuotaBucket {
+                bucket_id: "gemini-5h".to_owned(),
+                group_name: "Gemini Models".to_owned(),
+                remaining_fraction: 1.0,
+                reset_at_unix: Some(now + agy_proxy::store::FIVE_HOUR_WINDOW_SECS),
+                updated_at_unix: now,
+            },
+        ],
+        now,
+    );
+    // Ticking account already started its 5h window.
+    store_init.update_quota_buckets(
+        "ticking@gmail.com",
+        vec![agy_proxy::store::QuotaBucket {
+            bucket_id: "gemini-5h".to_owned(),
+            group_name: "Gemini Models".to_owned(),
+            remaining_fraction: 0.60,
+            reset_at_unix: Some(now + 10_000),
+            updated_at_unix: now,
+        }],
+        now,
+    );
+    // Banned account must never be warmed up.
+    store_init
+        .disable_account(
+            "banned@gmail.com",
+            DisableKind::Banned,
+            Duration::ZERO,
+            "ToS".to_owned(),
+            now,
+        )
+        .unwrap();
+    // Weekly-0% account must never be warmed up.
+    store_init.update_quota_buckets(
+        "weekly0@gmail.com",
+        vec![
+            agy_proxy::store::QuotaBucket {
+                bucket_id: "gemini-weekly".to_owned(),
+                group_name: "Gemini Models".to_owned(),
+                remaining_fraction: 0.0,
+                reset_at_unix: Some(now + 200_000),
+                updated_at_unix: now,
+            },
+            agy_proxy::store::QuotaBucket {
+                bucket_id: "gemini-5h".to_owned(),
+                group_name: "Gemini Models".to_owned(),
+                remaining_fraction: 1.0,
+                reset_at_unix: Some(now + agy_proxy::store::FIVE_HOUR_WINDOW_SECS),
+                updated_at_unix: now,
+            },
+        ],
+        now,
+    );
+    store_init.save().await.unwrap();
+
+    let store = Arc::new(RwLock::new(store_init));
+    let state = test_app_state(
+        upstream_url,
+        mock_agy.to_string_lossy().into_owned(),
+        Arc::clone(&store),
+        ControlHandles::default(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(state)).await;
+    });
+
+    let client = reqwest::Client::new();
+    let gen_body = serde_json::to_vec(&json!({
+        "project": "proj-a",
+        "model": "gemini-4-neon-high",
+        "request": { "contents": [{"role": "user", "parts": [{"text": "hello"}]}] }
+    }))
+    .unwrap();
+
+    // 1. Auto-refresh is OFF by default -> real request must NOT warm up idle accounts.
+    let r_off = client
+        .post(format!(
+            "http://{addr}/v1internal:streamGenerateContent?alt=sse"
+        ))
+        .header("content-type", "application/json")
+        .body(gen_body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_off.status(), StatusCode::OK);
+    let _ = r_off.text().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(warmed_tokens.lock().await.is_empty());
+
+    // 2. Invalid group rejected with 400.
+    let bad = client
+        .post(format!("http://{addr}/_proxy/auto-refresh"))
+        .json(&json!({ "groups": ["invalid"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Enable auto-refresh via control API; verify persistence to disk.
+    let enable_resp = client
+        .post(format!("http://{addr}/_proxy/auto-refresh"))
+        .json(&json!({ "enabled": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(enable_resp.status(), StatusCode::OK);
+    let enable_json: Value = enable_resp.json().await.unwrap();
+    assert_eq!(enable_json["config"]["enabled"], true);
+    assert_eq!(enable_json["config"]["groups"], json!(["gemini"]));
+    assert_eq!(
+        enable_json["config"]["gemini_model"],
+        agy_proxy::store::DEFAULT_GEMINI_WARMUP_MODEL
+    );
+    // Turning it on does NOT spawn any background timer by itself!
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(warmed_tokens.lock().await.is_empty());
+
+    // 4. Real Gemini generation request triggers background warmup ONLY for `idle@gmail.com`,
+    //    stripping tools and using `gemini-3.8-flash-low`.
+    let r_on = client
+        .post(format!(
+            "http://{addr}/v1internal:streamGenerateContent?alt=sse"
+        ))
+        .header("content-type", "application/json")
+        .body(gen_body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_on.status(), StatusCode::OK);
+    let _ = r_on.text().await.unwrap();
+
+    // Wait up to 3s for background warmup subprocess to finish.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if !warmed_tokens.lock().await.is_empty()
+            && store.read().await.accounts()[1]
+                .five_hour_window_until
+                .contains_key("gemini")
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for idle@gmail.com 5h auto-refresh"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    {
+        let warmed = warmed_tokens.lock().await;
+        assert_eq!(warmed.len(), 1);
+        assert_eq!(warmed[0].0, "Bearer tok-idle");
+        assert_eq!(warmed[0].1, agy_proxy::store::DEFAULT_GEMINI_WARMUP_MODEL);
+        assert!(!warmed[0].2, "warmup request must strip tools");
+    }
+
+    // 5. Subsequent real request must NOT re-ping `idle@gmail.com` because its 5h window is active.
+    let r_second = client
+        .post(format!(
+            "http://{addr}/v1internal:streamGenerateContent?alt=sse"
+        ))
+        .header("content-type", "application/json")
+        .body(gen_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_second.status(), StatusCode::OK);
+    let _ = r_second.text().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(warmed_tokens.lock().await.len(), 1);
+
+    // 6. Runtime switch to `3p` with custom model + manual `/_proxy/auto-refresh/now` warms `3p-5h`.
+    let now_resp = client
+        .post(format!("http://{addr}/_proxy/auto-refresh/now"))
+        .json(&json!({
+            "groups": ["3p"],
+            "third_party_model": "claude-sonnet-5-5-low"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(now_resp.status(), StatusCode::OK);
+    let now_json: Value = now_resp.json().await.unwrap();
+    let results = now_json["results"].as_array().unwrap();
+    assert!(
+        results.iter().any(|r| r["email"] == "idle@gmail.com"
+            && r["group"] == "3p"
+            && r["verdict"] == "started"),
+        "expected idle@gmail.com 3p warmup to succeed: {now_json}"
+    );
+    assert!(
+        !results.iter().any(|r| r["email"] == "banned@gmail.com"),
+        "banned account must never appear in warmup candidates: {now_json}"
+    );
+
+    // Persisted auto_refresh config survives reload from disk.
+    let reloaded = AccountStore::load(tmp.clone()).await.unwrap();
+    assert!(reloaded.auto_refresh().enabled);
+    assert!(
+        reloaded.accounts()[1]
+            .five_hour_window_until
+            .contains_key("gemini")
+    );
+    assert!(
+        reloaded.accounts()[1]
+            .five_hour_window_until
+            .contains_key("3p")
+    );
+
+    server_handle.abort();
+    up_handle.abort();
+    let _ = std::fs::remove_file(&mock_agy);
+    let _ = std::fs::remove_file(&tmp);
+}
