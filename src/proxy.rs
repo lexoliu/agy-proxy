@@ -185,6 +185,8 @@ struct AccountStatusItem {
     index: usize,
     email: String,
     label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account_tier: Option<String>,
     project_id: String,
     expires_at_unix: u64,
     status: String,
@@ -572,6 +574,7 @@ async fn build_status_json(state: &AppState, refresh_warnings: Vec<String>) -> s
             index,
             email: acc.email.clone(),
             label: acc.label.clone(),
+            account_tier: acc.account_tier.clone(),
             project_id: acc.project_id.clone(),
             expires_at_unix: acc.expires_at_unix,
             status: acc.status_summary_at(now),
@@ -2271,4 +2274,38 @@ fn synthesize_union_catalog_response(
     base.as_object_mut()?
         .insert("models".to_owned(), serde_json::Value::Object(merged));
     serde_json::to_vec(&base).ok().map(Bytes::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `/_proxy/status` account items must carry `account_tier` when known and omit
+    /// the key entirely when the tier was never observed (backward compatibility).
+    #[test]
+    fn account_status_item_serializes_tier_only_when_present() {
+        let item = |account_tier: Option<String>| AccountStatusItem {
+            index: 0,
+            email: "a@example.com".to_owned(),
+            label: None,
+            account_tier,
+            project_id: "proj".to_owned(),
+            expires_at_unix: u64::MAX,
+            status: "READY".to_owned(),
+            usage_line: String::new(),
+            quota_line: String::new(),
+            disabled_kind: None,
+            disabled_until_unix: None,
+            disabled_reason: None,
+            usage: UsageTotals::default(),
+            quota_buckets: Vec::new(),
+        };
+
+        let with_tier = serde_json::to_value(item(Some("free-tier+g1-pro-tier".to_owned())))
+            .expect("status item serializes");
+        assert_eq!(with_tier["account_tier"], "free-tier+g1-pro-tier");
+
+        let without_tier = serde_json::to_value(item(None)).expect("status item serializes");
+        assert!(without_tier.get("account_tier").is_none());
+    }
 }
