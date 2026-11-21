@@ -242,6 +242,10 @@ pub struct AccountRecord {
     /// Model ids that returned upstream 404 NOT_FOUND on this account's tier.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub unsupported_models: BTreeSet<String>,
+    /// Tier id last seen in `loadCodeAssist` (`currentTier.id`); the captured
+    /// `available_models` catalog is only valid under this tier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_tier: Option<String>,
     /// Confirmed or locally observed end timestamps for active 5h quota windows, keyed by quota group.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub five_hour_window_until: BTreeMap<String, u64>,
@@ -1148,6 +1152,34 @@ impl AccountStore {
         false
     }
 
+    /// Records the tier `loadCodeAssist` reports for this account. When the tier
+    /// changes (plan upgrade/downgrade), the captured model catalog is invalidated:
+    /// `available_models` is reset to unknown so selection is permissive until the
+    /// next `fetchAvailableModels` re-captures the catalog under the new tier.
+    /// Returns `true` when the stored tier changed.
+    pub fn update_account_tier(&mut self, email: &str, tier: &str) -> bool {
+        let Some(acc) = self.find_mut(email) else {
+            return false;
+        };
+        if acc.account_tier.as_deref() == Some(tier) {
+            return false;
+        }
+        if let Some(old) = acc.account_tier.take()
+            && (acc.available_models.is_some() || !acc.unsupported_models.is_empty())
+        {
+            tracing::info!(
+                %email,
+                old_tier = %old,
+                new_tier = %tier,
+                "account tier changed; invalidating captured model catalog"
+            );
+            acc.available_models = None;
+            acc.unsupported_models.clear();
+        }
+        acc.account_tier = Some(tier.to_owned());
+        true
+    }
+
     /// Replaces the account's advertised model set with the latest `fetchAvailableModels` keys,
     /// clearing any 404 marks for models the upstream now advertises again.
     pub fn update_available_models(&mut self, email: &str, models: BTreeSet<String>) {
@@ -1486,6 +1518,7 @@ mod tests {
             quota_buckets: Vec::new(),
             available_models: None,
             unsupported_models: BTreeSet::new(),
+            account_tier: None,
             five_hour_window_until: BTreeMap::new(),
         }
     }
@@ -1707,6 +1740,35 @@ mod tests {
             .select_fill_first(Some("gemini-4-carbon-high"), &empty, 1_300)
             .unwrap_err();
         assert!(!fail2.all_unsupported);
+    }
+
+    #[test]
+    fn tier_change_invalidates_captured_model_catalog() {
+        let mut store = AccountStore::new(
+            PathBuf::from("/tmp/unused3.json"),
+            vec![dummy_account("a@example.com")],
+        );
+        store.update_available_models(
+            "a@example.com",
+            ["gemini-3.8-flash-low"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        );
+        assert!(store.update_account_tier("a@example.com", "free-tier"));
+        // Same tier: catalog retained.
+        assert!(!store.update_account_tier("a@example.com", "free-tier"));
+        assert!(
+            store
+                .accounts()
+                .iter()
+                .any(|a| a.available_models.is_some())
+        );
+        // New tier: catalog invalidated until the next fetchAvailableModels capture.
+        assert!(store.update_account_tier("a@example.com", "ultra-tier"));
+        let acc = &store.accounts()[0];
+        assert_eq!(acc.account_tier.as_deref(), Some("ultra-tier"));
+        assert!(acc.available_models.is_none());
     }
 
     #[test]

@@ -168,6 +168,23 @@ pub fn extract_project_from_load_code_assist(body: &[u8]) -> Option<String> {
     Some(DEFAULT_PROJECT_ID.to_owned())
 }
 
+/// Extracts the tier id (`currentTier.id`, falling back to `currentTier.name`) from a
+/// `loadCodeAssist` JSON response — used to detect plan changes that invalidate the
+/// captured `available_models` catalog.
+pub fn extract_current_tier_from_load_code_assist(body: &[u8]) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let tier = val.get("currentTier")?;
+    for key in ["id", "name"] {
+        if let Some(s) = tier.get(key).and_then(|v| v.as_str()) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
 /// Extracts an Antigravity eligibility / browser-verification notice from a `loadCodeAssist` JSON response.
 pub fn extract_verification_required_from_load_code_assist(body: &[u8]) -> Option<String> {
     let val: serde_json::Value = serde_json::from_slice(body).ok()?;

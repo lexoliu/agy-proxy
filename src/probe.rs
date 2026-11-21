@@ -24,8 +24,9 @@ use crate::detector::{
 use crate::error::ProxyError;
 use crate::oauth::refresh_access_token;
 use crate::replay::{
-    extract_project_from_load_code_assist, extract_verification_required_from_load_code_assist,
-    filter_request_headers, filter_response_headers, prepare_body_for_account,
+    extract_current_tier_from_load_code_assist, extract_project_from_load_code_assist,
+    extract_verification_required_from_load_code_assist, filter_request_headers,
+    filter_response_headers, prepare_body_for_account,
 };
 use crate::store::{AccountSnapshot, AccountStore, DisableKind, FiveHourWindowState, now_unix};
 
@@ -1218,10 +1219,14 @@ async fn handle_pinned_passthrough(
     } else if insp.is_load_code_assist {
         let verif = extract_verification_required_from_load_code_assist(&body_bytes);
         let project = extract_project_from_load_code_assist(&body_bytes);
-        if verif.is_some() || project.is_some() {
+        let tier = extract_current_tier_from_load_code_assist(&body_bytes);
+        if verif.is_some() || project.is_some() || tier.is_some() {
             let mut s = state.store.write().await;
             if let Some(project_id) = project {
                 s.update_project(&state.email, project_id);
+            }
+            if let Some(t) = tier {
+                s.update_account_tier(&state.email, &t);
             }
             if let Some(reason) = verif {
                 drop(s);
