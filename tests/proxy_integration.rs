@@ -772,7 +772,6 @@ async fn usage_routes_to_active_model_fill_first_account() {
     for ep in [
         "/v1internal:retrieveUserQuotaSummary",
         "/v1internal:retrieveUserQuota",
-        "/v1internal:fetchAvailableModels",
     ] {
         let resp = client
             .post(format!("{proxy_url}{ep}"))
@@ -795,6 +794,23 @@ async fn usage_routes_to_active_model_fill_first_account() {
                 .contains("\"proj-b\"")
         );
     }
+
+    // `fetchAvailableModels` is a catalog query, not a `/usage` follower: it goes to
+    // `select_for_model_catalog`, which picks the lowest-index eligible account when
+    // no catalog is captured yet. A's gemini group cooldown only gates model-bound
+    // requests, so A answers the catalog.
+    let cat_resp = client
+        .post(format!("{proxy_url}/v1internal:fetchAvailableModels"))
+        .header("content-type", "application/json")
+        .body(r#"{"project":"proj-a"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cat_resp.status(), StatusCode::OK);
+    assert_eq!(
+        log.calls.lock().await.last().unwrap().auth.as_deref(),
+        Some("Bearer tok-a")
+    );
 
     // 3. Switching active model to Claude (`3p` group) routes `/usage` back to Account A (eligible for Claude).
     let c_resp = client
@@ -2428,6 +2444,340 @@ async fn model_unsupported_on_every_account_returns_404() {
     drop(s);
 
     server_handle.abort();
+    up_handle.abort();
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[tokio::test]
+async fn fetch_available_models_synthesizes_union_catalog_across_tiers() {
+    let tmp = std::env::temp_dir().join(format!("agy_proxy_test_{}.json", uuid::Uuid::new_v4()));
+    let ultra_catalog = r#"{"defaultAgentModelId":"gemini-4-carbon-high","models":{
+        "gemini-4-carbon-high":{"displayName":"Carbon High","quotaInfo":{"remainingFraction":0.9,"resetTime":"2099-01-01T00:00:00Z"}},
+        "gemini-4-carbon-medium":{"displayName":"Carbon Medium"},
+        "gemini-4-carbon-low":{"displayName":"Carbon Low"},
+        "gemini-pro-orchestrator":{"displayName":"Orch"},
+        "gemini-pro-orchestrator-argon":{"displayName":"Orch Argon"}
+    }}"#;
+    let pro_catalog = r#"{"defaultAgentModelId":"gemini-pro-orchestrator-g1-pro","models":{
+        "gemini-3.8-flash-low":{"displayName":"Flash"},
+        "gemini-pro-orchestrator-g1-pro":{"displayName":"G1 Pro"},
+        "gemini-4-carbon-disabled":{"disabled":true}
+    }}"#;
+
+    let (upstream_url, log, up_handle) = start_mock_upstream(move |call| {
+        let body = if call.auth.as_deref() == Some("Bearer tok-ultra") {
+            ultra_catalog
+        } else {
+            pro_catalog
+        };
+        async move { Response::new(Body::from(body)) }
+    })
+    .await;
+
+    let now = agy_proxy::store::now_unix();
+    let mut ultra = make_account("ultra@gmail.com", "tok-ultra", "p");
+    ultra.available_models = Some(
+        [
+            "gemini-4-carbon-high",
+            "gemini-4-carbon-medium",
+            "gemini-4-carbon-low",
+            "gemini-pro-orchestrator",
+            "gemini-pro-orchestrator-argon",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect(),
+    );
+    ultra.catalog_response = Some(serde_json::from_str(ultra_catalog).unwrap());
+    // Ultra temporarily cooled: catalog selection must skip it for the upstream
+    // call yet its captured catalog still feeds the synthesized union.
+    ultra.global_cooldown = Some(agy_proxy::store::CooldownInfo {
+        until_unix: now + 3_600,
+        reason: "cooldown".to_owned(),
+    });
+    let pro = make_account("pro@gmail.com", "tok-pro", "p");
+
+    let (proxy_url, store, proxy_handle) =
+        start_proxy(upstream_url, vec![pro, ultra], tmp.clone()).await;
+    // The active generation model is a Pro model; unpinned catalog requests must
+    // still reach `select_for_model_catalog`, never the active-model routing.
+    store
+        .write()
+        .await
+        .note_active_model("gemini-pro-orchestrator-g1-pro", true);
+
+    let client = reqwest::Client::new();
+    let send_catalog_req = |client: &reqwest::Client| {
+        client
+            .post(format!("{proxy_url}/v1internal:fetchAvailableModels"))
+            .header("user-agent", "antigravity/cli/1.5.13 darwin/arm64")
+            .json(&json!({"project": "p"}))
+    };
+
+    // Phase A: cooled Ultra is skipped upstream; Pro answers live, yet the union
+    // still exposes Ultra-only models and borrows Ultra's wider envelope.
+    let resp = send_catalog_req(&client).send().await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    let models = body["models"].as_object().unwrap();
+    assert!(models.contains_key("gemini-4-carbon-high"));
+    assert!(models.contains_key("gemini-4-carbon-medium"));
+    assert!(models.contains_key("gemini-pro-orchestrator-argon"));
+    assert!(models.contains_key("gemini-pro-orchestrator-g1-pro"));
+    assert!(models.contains_key("gemini-3.8-flash-low"));
+    assert!(
+        !models.contains_key("gemini-4-carbon-disabled"),
+        "family placeholder must be stripped once a live sibling is merged: {body}"
+    );
+    assert_eq!(body["defaultAgentModelId"], "gemini-4-carbon-high");
+    {
+        let calls = log.calls.lock().await;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].auth.as_deref(), Some("Bearer tok-pro"));
+    }
+    // Pro's live capture is retained for later unions.
+    {
+        let s = store.read().await;
+        let pro_acc = s
+            .accounts()
+            .iter()
+            .find(|a| a.email == "pro@gmail.com")
+            .unwrap();
+        assert!(pro_acc.catalog_response.is_some());
+        assert!(
+            pro_acc
+                .available_models
+                .as_ref()
+                .unwrap()
+                .contains("gemini-pro-orchestrator-g1-pro")
+        );
+    }
+
+    // Phase B: Ultra's cooldown expires -> widest captured catalog routes the
+    // upstream call to Ultra despite the active Pro model, and the union still
+    // merges Pro-only entries captured in phase A.
+    store
+        .write()
+        .await
+        .enable_account("ultra@gmail.com", true)
+        .unwrap();
+    let resp = send_catalog_req(&client).send().await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    let models = body["models"].as_object().unwrap();
+    assert!(models.contains_key("gemini-pro-orchestrator-g1-pro"));
+    assert!(models.contains_key("gemini-4-carbon-high"));
+    assert!(!models.contains_key("gemini-4-carbon-disabled"));
+    {
+        let calls = log.calls.lock().await;
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].auth.as_deref(), Some("Bearer tok-ultra"));
+    }
+
+    proxy_handle.abort();
+    up_handle.abort();
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[tokio::test]
+async fn non_generation_404_is_returned_without_blacklisting_model() {
+    let tmp = std::env::temp_dir().join(format!("agy_proxy_test_{}.json", uuid::Uuid::new_v4()));
+    let (upstream_url, log, up_handle) = start_mock_upstream(|_call| async move {
+        let mut resp = Response::new(Body::from(
+            r#"{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}"#,
+        ));
+        *resp.status_mut() = StatusCode::NOT_FOUND;
+        resp
+    })
+    .await;
+
+    let (proxy_url, store, proxy_handle) = start_proxy(
+        upstream_url,
+        vec![
+            make_account("a@example.com", "tok-a", "p"),
+            make_account("b@example.com", "tok-b", "p"),
+        ],
+        tmp.clone(),
+    )
+    .await;
+
+    // A 404 on an unrelated endpoint carrying "model" in the JSON body is relayed
+    // as-is and must NOT mark `gemini-4-neon-high` unsupported on account A.
+    let resp = reqwest::Client::new()
+        .post(format!("{proxy_url}/v1internal:someOtherRpc"))
+        .json(&json!({"model": "gemini-4-neon-high"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    {
+        let calls = log.calls.lock().await;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].auth.as_deref(), Some("Bearer tok-a"));
+    }
+    {
+        let s = store.read().await;
+        assert!(
+            s.accounts().iter().all(|a| a.unsupported_models.is_empty()),
+            "unrelated endpoint 404 must never blacklist a model"
+        );
+    }
+
+    proxy_handle.abort();
+    up_handle.abort();
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[tokio::test]
+async fn group_quota_429_fails_over_immediately_without_same_account_retry() {
+    let tmp = std::env::temp_dir().join(format!("agy_proxy_test_{}.json", uuid::Uuid::new_v4()));
+    let (upstream_url, log, up_handle) = start_mock_upstream(|call| async move {
+        if call.auth.as_deref() == Some("Bearer tok-a") {
+            let err = json!({
+                "error": {
+                    "code": 429,
+                    "message": "Individual quota reached. Resets in 2h.",
+                    "status": "RESOURCE_EXHAUSTED"
+                }
+            });
+            let mut resp = Response::new(Body::from(err.to_string()));
+            *resp.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+            return resp;
+        }
+        make_sse_response(&[json!({
+            "response": {
+                "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "SERVED_B"}]}}],
+                "usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 5, "totalTokenCount": 105}
+            }
+        })])
+    })
+    .await;
+
+    let (proxy_url, store, proxy_handle) = start_proxy(
+        upstream_url,
+        vec![
+            make_account("a@gmail.com", "tok-a", "p"),
+            make_account("b@gmail.com", "tok-b", "p"),
+        ],
+        tmp.clone(),
+    )
+    .await;
+
+    let resp = reqwest::Client::new()
+        .post(format!(
+            "{proxy_url}/v1internal:streamGenerateContent?alt=sse"
+        ))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::to_vec(&json!({
+                "project": "p",
+                "model": "gemini-4-carbon-high",
+                "request": { "contents": [{"role": "user", "parts": [{"text": "hi"}]}] }
+            }))
+            .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp.text().await.unwrap().contains("SERVED_B"));
+
+    {
+        let calls = log.calls.lock().await;
+        // Group exhaustion must skip the anti-probe same-account retry entirely:
+        // exactly one hit on A, then an immediate failover to B.
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].auth.as_deref(), Some("Bearer tok-a"));
+        assert_eq!(calls[1].auth.as_deref(), Some("Bearer tok-b"));
+    }
+    {
+        let s = store.read().await;
+        let a = &s.accounts()[0];
+        assert!(
+            a.group_cooldowns.contains_key("gemini"),
+            "group quota hit must cool the gemini quota group"
+        );
+        assert!(a.model_cooldowns.is_empty());
+    }
+
+    proxy_handle.abort();
+    up_handle.abort();
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[tokio::test]
+async fn in_band_sse_group_quota_cools_group_not_single_model() {
+    let tmp = std::env::temp_dir().join(format!("agy_proxy_test_{}.json", uuid::Uuid::new_v4()));
+    let (upstream_url, log, up_handle) = start_mock_upstream(|call| async move {
+        if call.auth.as_deref() == Some("Bearer tok-a") {
+            return make_sse_response(&[json!({
+                "error": {
+                    "code": 429,
+                    "message": "Individual quota reached. Resets in 2h.",
+                    "status": "RESOURCE_EXHAUSTED"
+                }
+            })]);
+        }
+        make_sse_response(&[json!({
+            "response": {
+                "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "SERVED_B"}]}}],
+                "usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 5, "totalTokenCount": 105}
+            }
+        })])
+    })
+    .await;
+
+    let (proxy_url, store, proxy_handle) = start_proxy(
+        upstream_url,
+        vec![
+            make_account("a@gmail.com", "tok-a", "p"),
+            make_account("b@gmail.com", "tok-b", "p"),
+        ],
+        tmp.clone(),
+    )
+    .await;
+
+    // `gemini-4-argon-high` draws from the `argon` quota group on this tier.
+    let resp = reqwest::Client::new()
+        .post(format!(
+            "{proxy_url}/v1internal:streamGenerateContent?alt=sse"
+        ))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::to_vec(&json!({
+                "project": "p",
+                "model": "gemini-4-argon-high",
+                "request": { "contents": [{"role": "user", "parts": [{"text": "hi"}]}] }
+            }))
+            .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp.text().await.unwrap().contains("SERVED_B"));
+
+    {
+        let calls = log.calls.lock().await;
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].auth.as_deref(), Some("Bearer tok-a"));
+        assert_eq!(calls[1].auth.as_deref(), Some("Bearer tok-b"));
+    }
+    {
+        let s = store.read().await;
+        let a = &s.accounts()[0];
+        assert!(
+            a.group_cooldowns.contains_key("argon"),
+            "in-band SSE group quota error must cool the argon group, not just one model"
+        );
+        assert!(
+            !a.model_cooldowns.contains_key("gemini-4-argon-high"),
+            "group-scoped exhaustion must not be recorded as a single-model cooldown"
+        );
+    }
+
+    proxy_handle.abort();
     up_handle.abort();
     let _ = std::fs::remove_file(&tmp);
 }
