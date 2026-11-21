@@ -147,7 +147,6 @@ impl Drop for ActiveRequestGuard {
 pub struct AppState {
     pub store: Arc<RwLock<AccountStore>>,
     pub watermarks: Arc<RwLock<ContextWatermarkCache>>,
-    pub refresh_lock: Arc<Mutex<()>>,
     pub auto_refresh_lock: Arc<Mutex<()>>,
     pub auto_refresh_backoff: Arc<RwLock<HashMap<(String, String), u64>>>,
     pub http: reqwest::Client,
@@ -391,7 +390,6 @@ async fn run_auto_refresh_sweep_locked(
         }
         let report = warmup_account_five_hour_window(
             Arc::clone(&state.store),
-            Arc::clone(&state.refresh_lock),
             state.http.clone(),
             &state.config,
             &cand.email,
@@ -496,7 +494,6 @@ async fn handle_test_account(
     });
     let report = probe_and_update_account(
         Arc::clone(&state.store),
-        Arc::clone(&state.refresh_lock),
         state.http.clone(),
         &state.config,
         &target,
@@ -517,8 +514,8 @@ pub async fn run_recovery_verifier_once(state: &AppState) {
     let pending = {
         let mut store = state.store.write().await;
         let list = store.accounts_pending_recovery_at(now);
-        if !list.is_empty() && !state.control.skips_disk_save() {
-            let _ = store.save().await;
+        if !list.is_empty() {
+            save_store_if_owning(state, &store).await;
         }
         list
     };
@@ -529,7 +526,6 @@ pub async fn run_recovery_verifier_once(state: &AppState) {
         tracing::info!(account = %snap.email, "running recovery verification probe for expired anomaly account");
         match probe_and_update_account(
             Arc::clone(&state.store),
-            Arc::clone(&state.refresh_lock),
             state.http.clone(),
             &state.config,
             &snap.email,
@@ -606,7 +602,6 @@ async fn handle_status(State(state): State<AppState>) -> impl IntoResponse {
 async fn handle_refresh_quotas(State(state): State<AppState>) -> impl IntoResponse {
     let warnings = refresh_all_quotas_via_agy(
         Arc::clone(&state.store),
-        Arc::clone(&state.refresh_lock),
         state.http.clone(),
         &state.config,
         !state.control.skips_disk_save(),
@@ -628,7 +623,7 @@ async fn handle_restart(State(state): State<AppState>) -> Result<impl IntoRespon
     }
     {
         let store = state.store.read().await;
-        store.save().await?;
+        store.save_logged().await;
     }
     let draining_requests = state.control.active_count();
     let old_pid = std::process::id();
@@ -660,7 +655,9 @@ async fn handle_enable(
 ) -> Result<impl IntoResponse, ProxyError> {
     let mut store = state.store.write().await;
     let email = store.enable_account(&target, q.clear_cooldowns)?;
-    store.save().await?;
+    if !state.control.skips_disk_save() {
+        store.save().await?;
+    }
     tracing::info!(%email, clear_cooldowns = q.clear_cooldowns, "re-enabled account via control API");
     Ok(axum::Json(json!({ "ok": true, "email": email })))
 }
@@ -678,7 +675,9 @@ async fn handle_disable(
         body.reason.clone(),
         now_unix(),
     )?;
-    store.save().await?;
+    if !state.control.skips_disk_save() {
+        store.save().await?;
+    }
     tracing::warn!(%email, seconds = body.seconds, reason = %body.reason, "disabled account via control API");
     Ok(axum::Json(json!({ "ok": true, "email": email })))
 }
@@ -860,10 +859,8 @@ async fn handle_passthrough(
         && let Some(ref model) = inspection.model
     {
         let mut store = state.store.write().await;
-        if store.note_active_model(model, inspection.is_streaming_generation)
-            && !state.control.skips_disk_save()
-        {
-            let _ = store.save().await;
+        if store.note_active_model(model, inspection.is_streaming_generation) {
+            save_store_if_owning(&state, &store).await;
         }
     }
 
@@ -1395,8 +1392,8 @@ async fn execute_passthrough_loop(
                         );
                         changed = true;
                     }
-                    if changed && !ctx.state.control.skips_disk_save() {
-                        let _ = store.save().await;
+                    if changed {
+                        save_store_if_owning(&ctx.state, &store).await;
                     }
                 }
             }
@@ -1432,9 +1429,7 @@ async fn execute_passthrough_loop(
                     let mut store = ctx.state.store.write().await;
                     store.update_quota_buckets(&snap.email, buckets, check_now);
                     store.clear_verification_required(&snap.email);
-                    if !ctx.state.control.skips_disk_save() {
-                        let _ = store.save().await;
-                    }
+                    save_store_if_owning(&ctx.state, &store).await;
                     if let Some(ref m) = routing_model
                         && !store.is_account_eligible(&snap.email, Some(m), check_now)
                     {
@@ -1605,8 +1600,15 @@ async fn ensure_fresh_token(
         return Ok(snap.access_token.clone());
     }
 
-    let _guard = state.refresh_lock.lock().await;
-    // Re-check inside lock in case a sibling request already refreshed this account.
+    // Per-account lock: refreshes for different accounts proceed in parallel while
+    // sibling requests on this account serialize (matches probe's `ensure_token`).
+    let acct_lock = {
+        let store = state.store.read().await;
+        store.refresh_lock_for(&snap.email)
+    };
+    let _acct_guard = acct_lock.lock().await;
+    // Re-check inside the per-account lock: a sibling request may already have
+    // refreshed this account's token while we waited for the mutex.
     if !force {
         let store = state.store.read().await;
         if let Some(acc) = store
@@ -1621,6 +1623,7 @@ async fn ensure_fresh_token(
 
     let (new_token, new_exp) = refresh_access_token(
         &state.http,
+        &state.config.oauth_token_url,
         &state.config.oauth_client_id,
         &state.config.oauth_client_secret,
         &snap.refresh_token,
@@ -1629,7 +1632,9 @@ async fn ensure_fresh_token(
 
     let mut store = state.store.write().await;
     store.update_token(&snap.email, new_token.clone(), new_exp);
-    store.save().await?;
+    // A local disk failure must not masquerade as an OAuth rejection: it logs a
+    // warning and the fresh token still serves the request.
+    save_store_if_owning(state, &store).await;
     Ok(new_token)
 }
 
@@ -1641,12 +1646,12 @@ async fn mark_global_cooldown_and_save(
 ) {
     let mut store = state.store.write().await;
     store.mark_global_cooldown(email, duration, reason, now_unix());
-    let _ = store.save().await;
+    save_store_if_owning(state, &store).await;
 }
 
 async fn save_store_if_owning(state: &AppState, store: &AccountStore) {
     if !state.control.skips_disk_save() {
-        let _ = store.save().await;
+        store.save_logged().await;
     }
 }
 

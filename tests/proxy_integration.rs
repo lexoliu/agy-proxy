@@ -67,12 +67,12 @@ fn test_app_state(
     AppState {
         store,
         watermarks: Arc::new(RwLock::new(ContextWatermarkCache::new())),
-        refresh_lock: Arc::new(Mutex::new(())),
         auto_refresh_lock: Arc::new(Mutex::new(())),
         auto_refresh_backoff: Arc::new(RwLock::new(std::collections::HashMap::new())),
         http: reqwest::Client::new(),
         config: RuntimeConfig {
             upstream_base,
+            oauth_token_url: agy_proxy::config::GOOGLE_TOKEN_URL.to_owned(),
             agy_bin,
             context_loss_cooldown: Duration::from_secs(21_600),
             default_quota_cooldown: Duration::from_secs(60),
@@ -2781,4 +2781,92 @@ async fn in_band_sse_group_quota_cools_group_not_single_model() {
     proxy_handle.abort();
     up_handle.abort();
     let _ = std::fs::remove_file(&tmp);
+}
+
+/// A local disk-write failure during token refresh must not masquerade as an
+/// OAuth rejection: the request is served with the fresh token and the account
+/// is NOT parked in a 300s `global_cooldown`.
+#[tokio::test]
+async fn token_refresh_survives_unwritable_state_path_without_cooling_account() {
+    // store.path() unwritable: the parent component is a regular file, so the
+    // save's create_dir_all/write fails with ENOTDIR/EEXIST on every attempt.
+    let blocker = std::env::temp_dir().join(format!("agy_proxy_blocker_{}", uuid::Uuid::new_v4()));
+    std::fs::write(&blocker, b"not a directory").unwrap();
+    let state_path = blocker.join("accounts.json");
+
+    // Mock OAuth token endpoint issuing a fresh access token.
+    let oauth_app = Router::new().route(
+        "/token",
+        post(|| async {
+            axum::Json(
+                json!({"access_token": "fresh-tok", "expires_in": 3_600, "token_type": "Bearer"}),
+            )
+        }),
+    );
+    let oauth_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let oauth_addr = oauth_listener.local_addr().unwrap();
+    let oauth_handle = tokio::spawn(async move {
+        let _ = axum::serve(oauth_listener, oauth_app).await;
+    });
+    let oauth_url = format!("http://{oauth_addr}");
+
+    let (upstream_url, log, up_handle) = start_mock_upstream(|_call| async {
+        axum::response::IntoResponse::into_response((
+            StatusCode::OK,
+            [("content-type", "application/json")],
+            r#"{"currentTier":{"id":"PRO"}}"#,
+        ))
+    })
+    .await;
+
+    let mut expired = make_account("a@gmail.com", "stale-tok", "proj-a");
+    expired.expires_at_unix = 0;
+    let store = Arc::new(RwLock::new(AccountStore::new(state_path, vec![expired])));
+    let mut app_state = test_app_state(
+        upstream_url,
+        "agy".to_owned(),
+        Arc::clone(&store),
+        ControlHandles::default(),
+    );
+    app_state.config.oauth_token_url = format!("{oauth_url}/token");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let proxy_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(app_state)).await;
+    });
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/v1internal:loadCodeAssist"))
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    {
+        let calls = log.calls.lock().await;
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.auth.as_deref() == Some("Bearer fresh-tok")),
+            "upstream must be called with the refreshed token, got: {calls:?}"
+        );
+    }
+    {
+        let s = store.read().await;
+        let acc = &s.accounts()[0];
+        assert_eq!(acc.access_token, "fresh-tok");
+        assert!(
+            acc.global_cooldown.is_none(),
+            "a local save() I/O failure must not cool the account: {:?}",
+            acc.global_cooldown
+        );
+    }
+
+    proxy_handle.abort();
+    up_handle.abort();
+    oauth_handle.abort();
+    let _ = std::fs::remove_file(&blocker);
 }

@@ -220,7 +220,6 @@ async fn spawn_pinned_loopback(
 /// pinned per account with bounded concurrency (`QUOTA_REFRESH_CONCURRENCY`).
 pub async fn refresh_all_quotas_via_agy(
     store: Arc<RwLock<AccountStore>>,
-    _refresh_lock: Arc<Mutex<()>>,
     http: reqwest::Client,
     config: &RuntimeConfig,
     allow_disk_save: bool,
@@ -246,7 +245,7 @@ pub async fn refresh_all_quotas_via_agy(
 
     if allow_disk_save {
         let s = store.read().await;
-        let _ = s.save().await;
+        s.save_logged().await;
     }
 
     results.into_iter().filter_map(Result::err).collect()
@@ -353,7 +352,6 @@ fn extract_verification_from_agy_output(stderr: &str, stdout: &str) -> Option<St
 #[allow(clippy::too_many_arguments)]
 pub async fn probe_and_update_account(
     store: Arc<RwLock<AccountStore>>,
-    _refresh_lock: Arc<Mutex<()>>,
     http: reqwest::Client,
     config: &RuntimeConfig,
     target: &str,
@@ -435,7 +433,7 @@ pub async fn probe_and_update_account(
             now,
         );
         if allow_disk_save {
-            let _ = s.save().await;
+            s.save_logged().await;
         }
         let status_after = status_of(&s, &snap.email, now);
         return Ok(AccountProbeReport {
@@ -468,7 +466,7 @@ pub async fn probe_and_update_account(
             now,
         );
         if allow_disk_save {
-            let _ = s.save().await;
+            s.save_logged().await;
         }
         let status_after = status_of(&s, &snap.email, now);
         return Ok(AccountProbeReport {
@@ -505,7 +503,7 @@ pub async fn probe_and_update_account(
             }
         }
         if allow_disk_save {
-            let _ = s.save().await;
+            s.save_logged().await;
         }
         let status_after = status_of(&s, &snap.email, now);
         return Ok(AccountProbeReport {
@@ -611,7 +609,7 @@ pub async fn probe_and_update_account(
                 now,
             );
             if allow_disk_save {
-                let _ = s.save().await;
+                s.save_logged().await;
             }
             let status_after = status_of(&s, &snap.email, now);
             return Ok(AccountProbeReport {
@@ -786,7 +784,7 @@ pub async fn probe_and_update_account(
         // `mark_recovery_passed` preserves permanent bans and manual disables.
         s.mark_recovery_passed(&snap.email);
         if allow_disk_save {
-            let _ = s.save().await;
+            s.save_logged().await;
         }
         status_of(&s, &snap.email, now)
     };
@@ -818,7 +816,6 @@ pub async fn probe_and_update_account(
 #[allow(clippy::too_many_arguments)]
 pub async fn warmup_account_five_hour_window(
     store: Arc<RwLock<AccountStore>>,
-    _refresh_lock: Arc<Mutex<()>>,
     http: reqwest::Client,
     config: &RuntimeConfig,
     email: &str,
@@ -832,7 +829,7 @@ pub async fn warmup_account_five_hour_window(
         let _ = refresh_single_account_quota(Arc::clone(&store), http.clone(), config, email).await;
         if allow_disk_save {
             let s = store.read().await;
-            let _ = s.save().await;
+            s.save_logged().await;
         }
     }
 
@@ -955,7 +952,7 @@ pub async fn warmup_account_five_hour_window(
             now,
         );
         if allow_disk_save {
-            let _ = s.save().await;
+            s.save_logged().await;
         }
         return AccountWarmupReport {
             email: email.to_owned(),
@@ -983,7 +980,7 @@ pub async fn warmup_account_five_hour_window(
             now,
         );
         if allow_disk_save {
-            let _ = s.save().await;
+            s.save_logged().await;
         }
         return AccountWarmupReport {
             email: email.to_owned(),
@@ -1004,7 +1001,7 @@ pub async fn warmup_account_five_hour_window(
             QuotaScope::Global => s.mark_global_cooldown(email, cooldown, reason.clone(), now),
         }
         if allow_disk_save {
-            let _ = s.save().await;
+            s.save_logged().await;
         }
         return AccountWarmupReport {
             email: email.to_owned(),
@@ -1055,7 +1052,7 @@ pub async fn warmup_account_five_hour_window(
         let mut s = store.write().await;
         s.mark_five_hour_window_started(email, group, now);
         if allow_disk_save {
-            let _ = s.save().await;
+            s.save_logged().await;
         }
     }
 
@@ -1065,7 +1062,7 @@ pub async fn warmup_account_five_hour_window(
     let reset_at_unix = {
         let s = store.read().await;
         if allow_disk_save {
-            let _ = s.save().await;
+            s.save_logged().await;
         }
         s.accounts()
             .iter()
@@ -1205,7 +1202,7 @@ async fn handle_pinned_passthrough(
             let mut s = state.store.write().await;
             s.mark_model_unsupported(&state.email, m);
             if state.allow_disk_save {
-                let _ = s.save().await;
+                s.save_logged().await;
             }
         }
         if is_target_model || is_usage_only {
@@ -1456,6 +1453,7 @@ async fn ensure_token(
     }
     let (tok, exp) = refresh_access_token(
         &state.http,
+        &state.config.oauth_token_url,
         &state.config.oauth_client_id,
         &state.config.oauth_client_secret,
         &snap.refresh_token,
@@ -1464,7 +1462,7 @@ async fn ensure_token(
     let mut s = state.store.write().await;
     s.update_token(&snap.email, tok.clone(), exp);
     if state.allow_disk_save {
-        let _ = s.save().await;
+        s.save_logged().await;
     }
     Ok(tok)
 }
@@ -1561,7 +1559,7 @@ async fn record_context_anomaly(
             now,
         );
         if allow_disk_save {
-            let _ = s.save().await;
+            s.save_logged().await;
         }
         status_of(&s, email, now)
     };

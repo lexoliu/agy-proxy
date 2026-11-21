@@ -12,14 +12,14 @@ use tokio::sync::{Mutex, RwLock, watch};
 use tracing_subscriber::EnvFilter;
 
 use agy_proxy::config::{
-    AutoRefreshAction, Cli, Command, RuntimeConfig, detect_process_supervisor, resolve_state_path,
+    AutoRefreshAction, Cli, Command, GOOGLE_TOKEN_URL, RuntimeConfig, detect_process_supervisor,
+    resolve_state_path,
 };
 use agy_proxy::detector::ContextWatermarkCache;
 use agy_proxy::error::ProxyError;
 use agy_proxy::oauth;
 use agy_proxy::probe::{
-    AccountProbeReport, AccountWarmupReport, ProbeVerdict, probe_and_update_account,
-    refresh_all_quotas_via_agy,
+    AccountProbeReport, AccountWarmupReport, probe_and_update_account, refresh_all_quotas_via_agy,
 };
 use agy_proxy::proxy::{
     AppState, ControlHandles, ShutdownMode, build_router, run_auto_refresh_sweep,
@@ -85,6 +85,7 @@ async fn run() -> Result<(), ProxyError> {
             let auto_refresh_enabled = store.auto_refresh().enabled;
             let config = RuntimeConfig {
                 upstream_base: cli.upstream,
+                oauth_token_url: GOOGLE_TOKEN_URL.to_owned(),
                 agy_bin: "agy".to_owned(),
                 context_loss_cooldown: Duration::from_secs(context_loss_cooldown_secs),
                 default_quota_cooldown: Duration::from_secs(default_quota_cooldown_secs),
@@ -116,7 +117,6 @@ async fn run() -> Result<(), ProxyError> {
             let app_state = AppState {
                 store: Arc::new(RwLock::new(store)),
                 watermarks: Arc::new(RwLock::new(ContextWatermarkCache::new())),
-                refresh_lock: Arc::new(Mutex::new(())),
                 auto_refresh_lock: Arc::new(Mutex::new(())),
                 auto_refresh_backoff: Arc::new(RwLock::new(HashMap::new())),
                 http,
@@ -168,47 +168,33 @@ async fn run() -> Result<(), ProxyError> {
             .await?;
             let base = proxy_url.trim_end_matches('/');
             let upsert_url = format!("{base}/_proxy/accounts/upsert");
-            let mut live_old_build = false;
-            match http
-                .post(&upsert_url)
-                .json(&record)
-                .timeout(Duration::from_secs(5))
-                .send()
-                .await
+            if let Some(v) = send_live_control_json(
+                http.post(&upsert_url)
+                    .json(&record)
+                    .timeout(Duration::from_secs(5)),
+            )
+            .await?
             {
-                Ok(resp) if resp.status().is_success() => {
-                    let v: serde_json::Value = resp.json().await?;
-                    let idx = v.get("index").and_then(|x| x.as_u64()).unwrap_or(0);
-                    let email = v
-                        .get("email")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or(&record.email);
-                    let project_id = v
-                        .get("project_id")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or(&record.project_id);
-                    let saved = v
-                        .get("state_path")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or(&state_display);
-                    println!(
-                        "Logged in account [{idx}] {email} (project={project_id}), added to live proxy ({saved})"
-                    );
-                    return Ok(());
-                }
-                Ok(resp) if resp.status() == http::StatusCode::NOT_FOUND => {
-                    live_old_build = true;
-                }
-                Ok(resp) => {
-                    let st = resp.status();
-                    let body = resp.text().await.unwrap_or_default();
-                    return Err(ProxyError::InvalidHttp(format!(
-                        "live proxy /_proxy/accounts/upsert returned HTTP {st}: {body}"
-                    )));
-                }
-                Err(_) => {}
+                let idx = v.get("index").and_then(|x| x.as_u64()).unwrap_or(0);
+                let email = v
+                    .get("email")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or(&record.email);
+                let project_id = v
+                    .get("project_id")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or(&record.project_id);
+                let saved = v
+                    .get("state_path")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or(&state_display);
+                println!(
+                    "Logged in account [{idx}] {email} (project={project_id}), added to live proxy ({saved})"
+                );
+                return Ok(());
             }
 
+            // `Ok(None)`: connection refused, so no live proxy owns `accounts.json`.
             let mut store = AccountStore::load(state_path).await?;
             let email = record.email.clone();
             let project_id = record.project_id.clone();
@@ -218,11 +204,6 @@ async fn run() -> Result<(), ProxyError> {
                 "Logged in account [{idx}] {email} (project={project_id}), saved to {}",
                 store.path().display()
             );
-            if live_old_build {
-                eprintln!(
-                    "warning: running proxy on {base} lacks /_proxy/accounts/upsert; run `agy-proxy restart` before `accounts` so it reloads the new account"
-                );
-            }
         }
 
         Command::Accounts { proxy_url, cached } => {
@@ -230,34 +211,12 @@ async fn run() -> Result<(), ProxyError> {
             let mut warnings: Vec<String> = Vec::new();
             let live_json: Option<serde_json::Value> = if cached {
                 let status_url = format!("{base}/_proxy/status");
-                match http
-                    .get(&status_url)
-                    .timeout(Duration::from_secs(2))
-                    .send()
-                    .await
-                {
-                    Ok(resp) if resp.status().is_success() => resp.json().await.ok(),
-                    _ => None,
-                }
+                send_live_control_json(http.get(&status_url).timeout(Duration::from_secs(2)))
+                    .await?
             } else {
                 let refresh_url = format!("{base}/_proxy/accounts/refresh");
-                match http
-                    .post(&refresh_url)
-                    .timeout(Duration::from_secs(60))
-                    .send()
-                    .await
-                {
-                    Ok(resp) if resp.status().is_success() => resp.json().await.ok(),
-                    Ok(resp) if resp.status() == http::StatusCode::NOT_FOUND => None,
-                    Ok(resp) => {
-                        let st = resp.status();
-                        let body = resp.text().await.unwrap_or_default();
-                        return Err(ProxyError::InvalidHttp(format!(
-                            "live quota refresh returned HTTP {st}: {body}"
-                        )));
-                    }
-                    Err(_) => None,
-                }
+                send_live_control_json(http.post(&refresh_url).timeout(Duration::from_secs(120)))
+                    .await?
             };
 
             let (items, auto_refresh_cfg): (Vec<AccountDisplayItem>, Option<AutoRefreshConfig>) =
@@ -284,7 +243,6 @@ async fn run() -> Result<(), ProxyError> {
                     let cfg = Some(store.auto_refresh().clone());
                     let list = if !store.accounts().is_empty() && !cached {
                         let store_arc = Arc::new(RwLock::new(store));
-                        let refresh_lock = Arc::new(Mutex::new(()));
                         let runtime_cfg = offline_runtime_config(
                             cli.upstream,
                             oauth_client_id,
@@ -292,7 +250,6 @@ async fn run() -> Result<(), ProxyError> {
                         );
                         warnings = refresh_all_quotas_via_agy(
                             Arc::clone(&store_arc),
-                            refresh_lock,
                             http.clone(),
                             &runtime_cfg,
                             true,
@@ -328,10 +285,9 @@ async fn run() -> Result<(), ProxyError> {
                 url::form_urlencoded::byte_serialize(target.as_bytes()).collect::<String>(),
                 clear_cooldowns
             );
-            if let Ok(resp) = http.post(&url).timeout(Duration::from_secs(3)).send().await
-                && resp.status().is_success()
+            if let Some(v) =
+                send_live_control_json(http.post(&url).timeout(Duration::from_secs(3))).await?
             {
-                let v: serde_json::Value = resp.json().await?;
                 println!("Enabled live account: {v}");
                 return Ok(());
             }
@@ -354,15 +310,13 @@ async fn run() -> Result<(), ProxyError> {
                 url::form_urlencoded::byte_serialize(target.as_bytes()).collect::<String>(),
             );
             let payload = serde_json::json!({ "seconds": seconds, "reason": reason });
-            if let Ok(resp) = http
-                .post(&url)
-                .json(&payload)
-                .timeout(Duration::from_secs(3))
-                .send()
-                .await
-                && resp.status().is_success()
+            if let Some(v) = send_live_control_json(
+                http.post(&url)
+                    .json(&payload)
+                    .timeout(Duration::from_secs(3)),
+            )
+            .await?
             {
-                let v: serde_json::Value = resp.json().await?;
                 println!("Disabled live account: {v}");
                 return Ok(());
             }
@@ -388,7 +342,9 @@ async fn run() -> Result<(), ProxyError> {
                 "{base}/_proxy/accounts/{}/promote",
                 url::form_urlencoded::byte_serialize(target.as_bytes()).collect::<String>(),
             );
-            if let Some(v) = post_live_account_action(&http, &url).await? {
+            if let Some(v) =
+                send_live_control_json(http.post(&url).timeout(Duration::from_secs(3))).await?
+            {
                 println!("Promoted live account to priority [0]: {v}");
                 return Ok(());
             }
@@ -408,7 +364,9 @@ async fn run() -> Result<(), ProxyError> {
                 "{base}/_proxy/accounts/{}/remove",
                 url::form_urlencoded::byte_serialize(target.as_bytes()).collect::<String>(),
             );
-            if let Some(v) = post_live_account_action(&http, &url).await? {
+            if let Some(v) =
+                send_live_control_json(http.post(&url).timeout(Duration::from_secs(3))).await?
+            {
                 println!("Removed live account: {v}");
                 return Ok(());
             }
@@ -499,40 +457,27 @@ async fn run() -> Result<(), ProxyError> {
                 url::form_urlencoded::byte_serialize(target.as_bytes()).collect::<String>(),
             );
             let payload = serde_json::json!({ "model": model, "quick": quick });
-            let mut live_lacks_test_route = false;
-            let live_report: Option<AccountProbeReport> = if let Ok(resp) = http
-                .post(&url)
-                .json(&payload)
-                .timeout(Duration::from_secs(120))
-                .send()
-                .await
+            let live_report: Option<AccountProbeReport> = match send_live_control_json(
+                http.post(&url)
+                    .json(&payload)
+                    .timeout(Duration::from_secs(120)),
+            )
+            .await?
             {
-                if resp.status().is_success() {
-                    Some(resp.json().await?)
-                } else if resp.status() == http::StatusCode::NOT_FOUND {
-                    live_lacks_test_route = true;
-                    None
-                } else {
-                    let st = resp.status();
-                    let body = resp.text().await.unwrap_or_default();
-                    return Err(ProxyError::InvalidHttp(format!(
-                        "probe via live proxy returned HTTP {st}: {body}"
-                    )));
-                }
-            } else {
-                None
+                Some(v) => Some(serde_json::from_value(v).map_err(|e| {
+                    ProxyError::InvalidHttp(format!("invalid probe report JSON: {e}"))
+                })?),
+                None => None,
             };
 
             let report: AccountProbeReport = if let Some(r) = live_report {
                 r
             } else {
                 let store = Arc::new(RwLock::new(AccountStore::load(state_path).await?));
-                let refresh_lock = Arc::new(Mutex::new(()));
                 let cfg =
                     offline_runtime_config(cli.upstream, oauth_client_id, oauth_client_secret);
-                let r = probe_and_update_account(
+                probe_and_update_account(
                     store,
-                    refresh_lock,
                     http.clone(),
                     &cfg,
                     &target,
@@ -540,33 +485,7 @@ async fn run() -> Result<(), ProxyError> {
                     quick,
                     true,
                 )
-                .await?;
-                if live_lacks_test_route
-                    && matches!(
-                        r.verdict,
-                        ProbeVerdict::Banned
-                            | ProbeVerdict::ContextLoss
-                            | ProbeVerdict::DegradedModel
-                    )
-                {
-                    let base = proxy_url.trim_end_matches('/');
-                    let enc = url::form_urlencoded::byte_serialize(r.email.as_bytes())
-                        .collect::<String>();
-                    let _ = http
-                        .post(format!("{base}/_proxy/accounts/{enc}/disable"))
-                        .json(&serde_json::json!({
-                            "seconds": 21_600,
-                            "reason": r.detail,
-                        }))
-                        .timeout(Duration::from_secs(3))
-                        .send()
-                        .await;
-                    eprintln!(
-                        "note: running proxy on {base} is an older build without /test; ran standalone probe and notified live proxy to disable {}",
-                        r.email
-                    );
-                }
-                r
+                .await?
             };
 
             print_probe_report(&report);
@@ -632,19 +551,21 @@ async fn run() -> Result<(), ProxyError> {
                 }
                 AutoRefreshAction::Status => {
                     let url = format!("{base}/_proxy/auto-refresh");
-                    let live = match http.get(&url).timeout(Duration::from_secs(3)).send().await {
-                        Ok(resp) if resp.status().is_success() => {
-                            Some(resp.json::<AutoRefreshStatusResponse>().await?)
-                        }
-                        Ok(resp) if resp.status() == http::StatusCode::NOT_FOUND => None,
-                        Ok(resp) => {
-                            let st = resp.status();
-                            let body = resp.text().await.unwrap_or_default();
-                            return Err(ProxyError::InvalidHttp(format!(
-                                "live proxy {url} returned HTTP {st}: {body}"
-                            )));
-                        }
-                        Err(_) => None,
+                    let live = match send_live_control_json(
+                        http.get(&url).timeout(Duration::from_secs(3)),
+                    )
+                    .await?
+                    {
+                        Some(v) => Some(
+                            serde_json::from_value::<AutoRefreshStatusResponse>(v).map_err(
+                                |e| {
+                                    ProxyError::InvalidHttp(format!(
+                                        "invalid auto-refresh status JSON: {e}"
+                                    ))
+                                },
+                            )?,
+                        ),
+                        None => None,
                     };
                     if let Some(status) = live {
                         print_auto_refresh_status(&status.config, &status.windows, now_unix());
@@ -671,49 +592,30 @@ async fn run() -> Result<(), ProxyError> {
                         "gemini_model": gemini_model,
                         "third_party_model": third_party_model,
                     });
-                    let mut live_old_build = false;
-                    let live_reports: Option<Vec<AccountWarmupReport>> = match http
-                        .post(&url)
-                        .json(&payload)
-                        .timeout(Duration::from_secs(300))
-                        .send()
-                        .await
-                    {
-                        Ok(resp) if resp.status().is_success() => {
-                            let v: serde_json::Value = resp.json().await?;
-                            let list = v
-                                .get("results")
-                                .cloned()
-                                .map(serde_json::from_value)
-                                .transpose()
-                                .map_err(|e| {
-                                    ProxyError::InvalidHttp(format!("invalid warmup JSON: {e}"))
-                                })?
-                                .unwrap_or_default();
-                            Some(list)
-                        }
-                        Ok(resp) if resp.status() == http::StatusCode::NOT_FOUND => {
-                            live_old_build = true;
-                            None
-                        }
-                        Ok(resp) => {
-                            let st = resp.status();
-                            let body = resp.text().await.unwrap_or_default();
-                            return Err(ProxyError::InvalidHttp(format!(
-                                "live proxy {url} returned HTTP {st}: {body}"
-                            )));
-                        }
-                        Err(_) => None,
-                    };
+                    let live_reports: Option<Vec<AccountWarmupReport>> =
+                        match send_live_control_json(
+                            http.post(&url)
+                                .json(&payload)
+                                .timeout(Duration::from_secs(300)),
+                        )
+                        .await?
+                        {
+                            Some(v) => Some(
+                                v.get("results")
+                                    .cloned()
+                                    .map(serde_json::from_value)
+                                    .transpose()
+                                    .map_err(|e| {
+                                        ProxyError::InvalidHttp(format!("invalid warmup JSON: {e}"))
+                                    })?
+                                    .unwrap_or_default(),
+                            ),
+                            None => None,
+                        };
 
                     let reports = if let Some(r) = live_reports {
                         r
                     } else {
-                        if live_old_build {
-                            eprintln!(
-                                "warning: running proxy on {base} lacks /_proxy/auto-refresh/now; running standalone warmup against {state_display}"
-                            );
-                        }
                         let store = AccountStore::load(state_path).await?;
                         let mut effective = store.auto_refresh().clone();
                         if let Some(g) = parsed_groups {
@@ -745,7 +647,6 @@ async fn run() -> Result<(), ProxyError> {
                         let state = AppState {
                             store: Arc::new(RwLock::new(store)),
                             watermarks: Arc::new(RwLock::new(ContextWatermarkCache::new())),
-                            refresh_lock: Arc::new(Mutex::new(())),
                             auto_refresh_lock: Arc::new(Mutex::new(())),
                             auto_refresh_backoff: Arc::new(RwLock::new(HashMap::new())),
                             http: http.clone(),
@@ -818,44 +719,27 @@ async fn apply_auto_refresh_update(
         "gemini_model": gemini_model,
         "third_party_model": third_party_model,
     });
-    let mut live_old_build = false;
-    match http
-        .post(&url)
-        .json(&payload)
-        .timeout(Duration::from_secs(3))
-        .send()
-        .await
+    if let Some(v) = send_live_control_json(
+        http.post(&url)
+            .json(&payload)
+            .timeout(Duration::from_secs(3)),
+    )
+    .await?
     {
-        Ok(resp) if resp.status().is_success() => {
-            let status: AutoRefreshStatusResponse = resp.json().await?;
-            print_auto_refresh_status(&status.config, &status.windows, now_unix());
-            return Ok(());
-        }
-        Ok(resp) if resp.status() == http::StatusCode::NOT_FOUND => {
-            live_old_build = true;
-        }
-        Ok(resp) => {
-            let st = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(ProxyError::InvalidHttp(format!(
-                "live proxy {url} returned HTTP {st}: {body}"
-            )));
-        }
-        Err(_) => {}
+        let status: AutoRefreshStatusResponse = serde_json::from_value(v).map_err(|e| {
+            ProxyError::InvalidHttp(format!("invalid auto-refresh status JSON: {e}"))
+        })?;
+        print_auto_refresh_status(&status.config, &status.windows, now_unix());
+        return Ok(());
     }
 
+    // `Ok(None)`: connection refused, so no live proxy owns `accounts.json`.
     let mut store = AccountStore::load(state_path).await?;
     let cfg = store.update_auto_refresh(enabled, groups, gemini_model, third_party_model)?;
     store.save().await?;
     let now = now_unix();
     let windows = build_local_auto_refresh_windows(&store, &cfg, now);
     print_auto_refresh_status(&cfg, &windows, now);
-    if live_old_build {
-        eprintln!(
-            "warning: running proxy on {base} lacks /_proxy/auto-refresh; saved to {} — run `agy-proxy restart` to apply live",
-            store.path().display()
-        );
-    }
     Ok(())
 }
 
@@ -947,24 +831,32 @@ fn print_probe_report(r: &AccountProbeReport) {
     }
 }
 
-async fn post_live_account_action(
-    http: &reqwest::Client,
-    url: &str,
+/// Returns true only when `err` indicates no proxy is listening (`is_connect()`),
+/// never on request timeouts or mid-response transport errors against a live server.
+fn is_proxy_offline_error(err: &reqwest::Error) -> bool {
+    err.is_connect()
+}
+
+/// Sends a control request to a live proxy and classifies the outcome:
+/// `Ok(Some(json))` on 2xx, `Err(InvalidHttp)` on any other status, `Ok(None)`
+/// only when the connection was refused (no proxy listening — the offline disk
+/// fallback is safe), and `Err(Http)` on timeouts/transport errors so CLI
+/// commands never rewrite `accounts.json` behind a live-but-slow proxy.
+async fn send_live_control_json(
+    req: reqwest::RequestBuilder,
 ) -> Result<Option<serde_json::Value>, ProxyError> {
-    let Ok(resp) = http.post(url).timeout(Duration::from_secs(3)).send().await else {
-        return Ok(None);
-    };
-    if resp.status().is_success() {
-        return Ok(Some(resp.json().await?));
+    match req.send().await {
+        Ok(resp) if resp.status().is_success() => Ok(Some(resp.json().await?)),
+        Ok(resp) => {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            Err(ProxyError::InvalidHttp(format!(
+                "live proxy returned HTTP {status}: {body}"
+            )))
+        }
+        Err(err) if is_proxy_offline_error(&err) => Ok(None),
+        Err(err) => Err(ProxyError::Http(err)),
     }
-    let st = resp.status();
-    let body = resp.text().await.unwrap_or_default();
-    if st == http::StatusCode::NOT_FOUND && body.trim() == "unknown /_proxy control route" {
-        return Ok(None);
-    }
-    Err(ProxyError::InvalidHttp(format!(
-        "live proxy action {url} returned HTTP {st}: {body}"
-    )))
 }
 
 fn offline_runtime_config(
@@ -974,6 +866,7 @@ fn offline_runtime_config(
 ) -> RuntimeConfig {
     RuntimeConfig {
         upstream_base,
+        oauth_token_url: GOOGLE_TOKEN_URL.to_owned(),
         agy_bin: "agy".to_owned(),
         context_loss_cooldown: Duration::from_secs(21_600),
         default_quota_cooldown: Duration::from_secs(60),
@@ -1261,7 +1154,7 @@ async fn run_serve_with_graceful_shutdown(
         );
         {
             let store = state_for_signal.store.read().await;
-            let _ = store.save().await;
+            store.save_logged().await;
         }
         state_for_signal.control.request_shutdown(mode);
         let _ = graceful_tx.send(());
@@ -1311,7 +1204,7 @@ async fn run_serve_with_graceful_shutdown(
     // persists every mutation observed while draining right before exiting 0.
     if mode == ShutdownMode::Stop || state.control.is_supervised() {
         let store = state.store.read().await;
-        let _ = store.save().await;
+        store.save_logged().await;
     }
     tracing::info!(?mode, "agy-proxy exited cleanly");
     Ok(())
@@ -1524,5 +1417,69 @@ mod tests {
             control.request_shutdown(ShutdownMode::Stop);
             assert!(!control.skips_disk_save());
         }
+    }
+
+    /// CLI commands may fall back to direct disk writes only when no proxy is
+    /// listening (`ECONNREFUSED` → `Ok(None)`): a hung server past the client
+    /// timeout is `Err(Http)` and a live non-2xx answer is `Err(InvalidHttp)`.
+    #[tokio::test]
+    async fn send_live_control_json_distinguishes_offline_timeout_and_http_errors() {
+        let http = reqwest::Client::new();
+
+        // Hung live proxy: accepts the connection then stalls past the timeout.
+        let stall_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall_addr = stall_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = stall_listener.accept().await {
+                tokio::spawn(async move {
+                    let _hold = sock;
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                });
+            }
+        });
+        let timed_out = send_live_control_json(
+            http.get(format!("http://{stall_addr}/_proxy/status"))
+                .timeout(Duration::from_millis(100)),
+        )
+        .await;
+        assert!(
+            matches!(timed_out, Err(ProxyError::Http(_))),
+            "timeout on a live proxy must be Err(Http), got {timed_out:?}"
+        );
+
+        // Live proxy answering non-2xx → InvalidHttp, never the offline fallback.
+        let err_app = axum::Router::new().route(
+            "/_proxy/missing",
+            axum::routing::get(|| async { (axum::http::StatusCode::NOT_FOUND, "gone") }),
+        );
+        let err_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let err_addr = err_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(err_listener, err_app).await;
+        });
+        let http_err = send_live_control_json(
+            http.get(format!("http://{err_addr}/_proxy/missing"))
+                .timeout(Duration::from_secs(2)),
+        )
+        .await;
+        assert!(
+            matches!(http_err, Err(ProxyError::InvalidHttp(_))),
+            "HTTP 404 on a live proxy must be Err(InvalidHttp), got {http_err:?}"
+        );
+
+        // Closed port → ECONNREFUSED → Ok(None) (safe offline fallback).
+        let refused_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let refused_addr = refused_listener.local_addr().unwrap();
+        drop(refused_listener);
+        let refused = send_live_control_json(
+            http.get(format!("http://{refused_addr}/_proxy/status"))
+                .timeout(Duration::from_secs(2)),
+        )
+        .await
+        .unwrap();
+        assert!(
+            refused.is_none(),
+            "connection refused must map to Ok(None), got {refused:?}"
+        );
     }
 }

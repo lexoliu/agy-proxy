@@ -882,6 +882,9 @@ pub struct AccountStore {
     /// keyed by lowercased email) shared by proxy and probe refresh paths.
     refresh_locks:
         std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    /// Serializes `save` so the serialized snapshot stays ordered with the atomic
+    /// rename on disk when concurrent callers persist overlapping mutations.
+    save_lock: tokio::sync::Mutex<()>,
 }
 
 impl AccountStore {
@@ -896,6 +899,7 @@ impl AccountStore {
                     auto_refresh: state.auto_refresh,
                     accounts: state.accounts,
                     refresh_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
+                    save_lock: tokio::sync::Mutex::new(()),
                 })
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self {
@@ -904,6 +908,7 @@ impl AccountStore {
                 auto_refresh: AutoRefreshConfig::default(),
                 accounts: Vec::new(),
                 refresh_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
+                save_lock: tokio::sync::Mutex::new(()),
             }),
             Err(err) => Err(ProxyError::Io(err)),
         }
@@ -917,6 +922,7 @@ impl AccountStore {
             auto_refresh: AutoRefreshConfig::default(),
             accounts,
             refresh_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
+            save_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -1062,7 +1068,12 @@ impl AccountStore {
     }
 
     /// Atomically writes the current state to disk with restrictive permissions (`0600` on Unix).
+    ///
+    /// `save_lock` is held before serializing so each saved snapshot is ordered with
+    /// its rename on disk; every attempt writes a unique sibling temp file that is
+    /// removed again when any step before the atomic rename fails.
     pub async fn save(&self) -> Result<(), ProxyError> {
+        let _guard = self.save_lock.lock().await;
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent).await?;
         }
@@ -1075,16 +1086,40 @@ impl AccountStore {
         let mut data = serde_json::to_vec_pretty(&state)?;
         data.push(b'\n');
 
-        let tmp = self.path.with_extension("json.tmp");
-        fs::write(&tmp, &data).await?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perm = std::fs::Permissions::from_mode(0o600);
-            fs::set_permissions(&tmp, perm).await?;
+        let name = self
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "accounts.json".to_owned());
+        let tmp = self.path.with_file_name(format!(
+            "{}.{}.{}.tmp",
+            name,
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let outcome = async {
+            fs::write(&tmp, &data).await?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let perm = std::fs::Permissions::from_mode(0o600);
+                fs::set_permissions(&tmp, perm).await?;
+            }
+            fs::rename(&tmp, &self.path).await
         }
-        fs::rename(&tmp, &self.path).await?;
+        .await;
+        if let Err(err) = outcome {
+            let _ = fs::remove_file(&tmp).await;
+            return Err(err.into());
+        }
         Ok(())
+    }
+
+    /// Persists state atomically, logging a `tracing::warn!` on I/O failure instead of failing the caller.
+    pub async fn save_logged(&self) {
+        if let Err(err) = self.save().await {
+            tracing::warn!(path = %self.path.display(), %err, "failed persisting account store to disk");
+        }
     }
 
     /// Picks the eligible account with the widest captured model catalog for
@@ -3162,5 +3197,58 @@ mod tests {
         assert_eq!(banned.disabled_until_unix, Some(u64::MAX));
         assert_eq!(banned.disabled_reason.as_deref(), Some("ToS"));
         assert!(!banned.pending_recovery_test);
+    }
+
+    /// Sixteen concurrent `save()` calls per wave (matching `store.read().await.save()`
+    /// callers) must all succeed through the save lock + unique temp files: no `.tmp`
+    /// file leaks, and the reloaded state parses back with `0600` permissions.
+    #[tokio::test]
+    async fn concurrent_saves_serialize_and_leave_no_tmp_files() {
+        let dir = std::env::temp_dir().join(format!("agy_store_save_{}", uuid::Uuid::new_v4()));
+        let path = dir.join("accounts.json");
+        let store = std::sync::Arc::new(tokio::sync::RwLock::new(AccountStore::new(
+            path.clone(),
+            vec![
+                dummy_account("a@example.com"),
+                dummy_account("b@example.com"),
+            ],
+        )));
+
+        for wave in 0..3u64 {
+            let mut handles = Vec::new();
+            for _ in 0..16 {
+                let store = std::sync::Arc::clone(&store);
+                handles.push(tokio::spawn(async move { store.read().await.save().await }));
+            }
+            for h in handles {
+                h.await.unwrap().unwrap();
+            }
+            store.write().await.update_token(
+                "a@example.com",
+                format!("tok-wave-{wave}"),
+                u64::MAX - wave,
+            );
+        }
+
+        let mut entries = tokio::fs::read_dir(&dir).await.unwrap();
+        let mut names = Vec::new();
+        while let Some(e) = entries.next_entry().await.unwrap() {
+            names.push(e.file_name().to_string_lossy().into_owned());
+        }
+        names.sort();
+        assert_eq!(names, ["accounts.json"], "no .tmp files may leak");
+
+        let reloaded = AccountStore::load(path.clone()).await.unwrap();
+        assert_eq!(reloaded.accounts().len(), 2);
+        assert_eq!(reloaded.accounts()[0].email, "a@example.com");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "state file permissions");
+        }
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

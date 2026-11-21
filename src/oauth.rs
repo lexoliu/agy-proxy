@@ -124,9 +124,11 @@ pub async fn login_interactive(
     })
 }
 
-/// Refreshes an expired or near-expiry OAuth2 access token using `refresh_token`.
+/// Refreshes an expired or near-expiry OAuth2 access token using `refresh_token`,
+/// posting the grant to `token_url` (normally [`GOOGLE_TOKEN_URL`]).
 pub async fn refresh_access_token(
     http: &reqwest::Client,
+    token_url: &str,
     client_id: &str,
     client_secret: &str,
     refresh_token: &str,
@@ -139,7 +141,7 @@ pub async fn refresh_access_token(
         .finish();
 
     let resp = http
-        .post(GOOGLE_TOKEN_URL)
+        .post(token_url)
         .header(
             reqwest::header::CONTENT_TYPE,
             "application/x-www-form-urlencoded",
