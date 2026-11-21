@@ -101,6 +101,15 @@ pub enum Command {
         #[arg(long, default_value_t = 300)]
         shutdown_grace_secs: u64,
 
+        /// Delegate process relaunch on restart to an external supervisor (`launchd`/`systemd`); auto-detected when omitted.
+        #[arg(
+            long,
+            env = "AGY_PROXY_SUPERVISED",
+            num_args = 0..=1,
+            default_missing_value = "true"
+        )]
+        supervised: Option<bool>,
+
         /// Override persisted 5-hour auto-refresh toggle (`true`/`false`); when omitted, uses state file.
         #[arg(
             long,
@@ -325,4 +334,35 @@ pub fn resolve_state_path(explicit: Option<PathBuf>) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
         .join("agy-proxy")
         .join("accounts.json")
+}
+
+/// Detects whether this process runs under a supervisor (`launchd` `KeepAlive`,
+/// `systemd` `Restart=`) that relaunches it after exit. An explicit
+/// `--supervised`/`AGY_PROXY_SUPERVISED` setting always wins over auto-detection.
+pub fn detect_process_supervisor(explicit: Option<bool>) -> bool {
+    detect_process_supervisor_from_env(
+        explicit,
+        std::env::var("XPC_SERVICE_NAME").ok().as_deref(),
+        std::env::var("INVOCATION_ID").ok().as_deref(),
+    )
+}
+
+/// Pure form of [`detect_process_supervisor`] taking the probed environment values:
+/// `xpc_service` is `XPC_SERVICE_NAME` and `invocation_id` is `INVOCATION_ID`.
+///
+/// `systemd` sets a non-empty `INVOCATION_ID` per service invocation. macOS `launchd`
+/// sets `XPC_SERVICE_NAME` to the job's `Label` (e.g. `com.lexo.agy-proxy`), while
+/// interactive shells and apps see `"0"`, `"application.*"`, or nothing at all.
+pub fn detect_process_supervisor_from_env(
+    explicit: Option<bool>,
+    xpc_service: Option<&str>,
+    invocation_id: Option<&str>,
+) -> bool {
+    if let Some(flag) = explicit {
+        return flag;
+    }
+    if invocation_id.is_some_and(|s| !s.is_empty()) {
+        return true;
+    }
+    xpc_service.is_some_and(|s| !s.is_empty() && s != "0" && !s.starts_with("application."))
 }

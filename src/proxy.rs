@@ -18,10 +18,11 @@ use tokio::sync::{Mutex, RwLock, watch};
 use crate::config::RuntimeConfig;
 use crate::detector::{
     ContextProfile, ContextWatermarkCache, QuotaScope, RequestInspection, SseEventScanner,
-    StreamVerdict, evaluate_chunk_json, extract_available_models, extract_candidate_text,
-    extract_quota_buckets_from_summary, extract_usage_delta, finalize_eof_verdict, inspect_request,
-    is_account_disabled_http_error, is_account_verification_http_error, is_quota_http_error,
-    parse_quota_cooldown,
+    StreamVerdict, classify_quota_scope, evaluate_chunk_json, extract_available_models,
+    extract_candidate_text, extract_quota_buckets_from_summary, extract_usage_delta,
+    finalize_eof_verdict, inspect_request, is_account_disabled_http_error,
+    is_account_verification_http_error, is_authoritative_catalog_request, is_disabled_model_entry,
+    is_model_not_found_http_error, is_quota_http_error, normalize_model_id, parse_quota_cooldown,
 };
 use crate::error::ProxyError;
 use crate::oauth::refresh_access_token;
@@ -56,6 +57,8 @@ pub struct ControlHandles {
     pub active_requests: Arc<AtomicUsize>,
     pub draining: Arc<AtomicBool>,
     pub handoff_skip_save: Arc<AtomicBool>,
+    supervised: bool,
+    shutdown_grace_secs: u64,
     shutdown_tx: watch::Sender<Option<ShutdownMode>>,
 }
 
@@ -73,15 +76,37 @@ impl ControlHandles {
                 active_requests: Arc::new(AtomicUsize::new(0)),
                 draining: Arc::new(AtomicBool::new(false)),
                 handoff_skip_save: Arc::new(AtomicBool::new(false)),
+                supervised: false,
+                shutdown_grace_secs: 300,
                 shutdown_tx,
             },
             rx,
         )
     }
 
+    /// Records whether an external supervisor relaunches this process on restart
+    /// and the drain budget, both reported to control API clients.
+    pub fn with_lifecycle(mut self, supervised: bool, shutdown_grace_secs: u64) -> Self {
+        self.supervised = supervised;
+        self.shutdown_grace_secs = shutdown_grace_secs;
+        self
+    }
+
+    pub fn is_supervised(&self) -> bool {
+        self.supervised
+    }
+
+    pub fn shutdown_grace_secs(&self) -> u64 {
+        self.shutdown_grace_secs
+    }
+
     pub fn request_shutdown(&self, mode: ShutdownMode) {
         self.draining.store(true, Ordering::SeqCst);
-        if mode == ShutdownMode::Restart {
+        // A self-spawned replacement takes over the state file after handoff, so
+        // this process stops persisting. Under a supervisor the replacement only
+        // starts after this process exits, which keeps owning `accounts.json`
+        // throughout the drain and must keep saving.
+        if mode == ShutdownMode::Restart && !self.supervised {
             self.handoff_skip_save.store(true, Ordering::SeqCst);
         }
         let _ = self.shutdown_tx.send(Some(mode));
@@ -597,6 +622,8 @@ async fn handle_restart(State(state): State<AppState>) -> Result<impl IntoRespon
             "old_pid": std::process::id(),
             "draining": true,
             "draining_requests": state.control.active_count(),
+            "supervised": state.control.is_supervised(),
+            "grace_secs": state.control.shutdown_grace_secs(),
         })));
     }
     {
@@ -621,6 +648,8 @@ async fn handle_restart(State(state): State<AppState>) -> Result<impl IntoRespon
         "old_pid": old_pid,
         "draining": true,
         "draining_requests": draining_requests,
+        "supervised": state.control.is_supervised(),
+        "grace_secs": state.control.shutdown_grace_secs(),
     })))
 }
 
@@ -749,6 +778,10 @@ impl PassthroughCtx {
         is_sse_req: bool,
         in_sse_keepalive: bool,
     ) -> Option<RetryAction> {
+        // A draining instance must never park a request in the outage retry loop.
+        if self.state.control.is_draining() {
+            return None;
+        }
         let max_budget = self.state.config.network_retry_max;
         if max_budget.is_zero() {
             return None;
@@ -985,6 +1018,10 @@ fn build_network_unavailable_response(reason: &str) -> Response {
     resp
 }
 
+/// Response deadline for non-streaming upstream calls; `alt=sse` requests stay
+/// unbounded so long thinking SSE streams are never cut short.
+const NON_STREAMING_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
+
 async fn execute_passthrough_loop(
     ctx: &mut PassthroughCtx,
     in_sse_keepalive: bool,
@@ -996,7 +1033,12 @@ async fn execute_passthrough_loop(
         let (snap, routing_model) = {
             let mut store = ctx.state.store.write().await;
             let active = store.active_model().map(str::to_owned);
-            let routing_model = if ctx.inspection.is_usage_or_model_query {
+            let routing_model = if ctx.inspection.is_available_models {
+                // `fetchAvailableModels` must never inherit the active generation
+                // model: an unpinned catalog request always selects the widest
+                // captured catalog via `select_for_model_catalog`.
+                ctx.inspection.model.clone()
+            } else if ctx.inspection.is_usage_or_model_query {
                 ctx.inspection.model.clone().or(active)
             } else {
                 ctx.inspection.model.clone()
@@ -1075,15 +1117,16 @@ async fn execute_passthrough_loop(
             "forwarding request"
         );
 
-        let resp = match ctx
+        let mut upstream_req = ctx
             .state
             .http
             .request(ctx.method.clone(), &target_url)
             .headers(out_headers)
-            .body(out_body.into_owned())
-            .send()
-            .await
-        {
+            .body(out_body.into_owned());
+        if !is_sse_req {
+            upstream_req = upstream_req.timeout(NON_STREAMING_UPSTREAM_TIMEOUT);
+        }
+        let resp = match upstream_req.send().await {
             Ok(r) => r,
             Err(err) => {
                 let reason = format!("upstream transport error: {err}");
@@ -1174,7 +1217,8 @@ async fn execute_passthrough_loop(
             if is_quota_http_error(status, &err_bytes) {
                 ctx.clear_outage();
                 let now = now_unix();
-                let cached_reset = cached_reset_for(&snap, ctx.inspection.model.as_deref(), now);
+                let cached_reset =
+                    snap.cached_reset_for_model(ctx.inspection.model.as_deref(), now);
                 let (cooldown, scope, reason) = parse_quota_cooldown(
                     &resp_headers,
                     &err_bytes,
@@ -1240,12 +1284,17 @@ async fn execute_passthrough_loop(
                     return Ok(PassthroughOutcome::Respond(response));
                 }
                 Ok(SseOutcome::QuotaError { cooldown, reason }) => {
-                    let scope = ctx
-                        .inspection
-                        .model
-                        .as_deref()
-                        .map(|_| QuotaScope::Model)
-                        .unwrap_or(QuotaScope::Global);
+                    let scope = classify_quota_scope(&reason, ctx.inspection.model.as_deref());
+                    // When the in-band frame omitted an explicit retry delay, prefer
+                    // the account's cached bucket reset over the generic fallback.
+                    let cooldown = if cooldown == ctx.state.config.default_quota_cooldown {
+                        snap.cached_reset_for_model(ctx.inspection.model.as_deref(), now)
+                            .filter(|&ts| ts > now)
+                            .map(|ts| Duration::from_secs(ts - now))
+                            .unwrap_or(cooldown)
+                    } else {
+                        cooldown
+                    };
                     handle_quota_hit(
                         &ctx.state,
                         &snap.email,
@@ -1298,7 +1347,7 @@ async fn execute_passthrough_loop(
             }
         }
 
-        let resp_bytes = match resp.bytes().await {
+        let mut resp_bytes = match resp.bytes().await {
             Ok(b) => b,
             Err(err) => {
                 let reason = format!("response body transport drop: {err}");
@@ -1318,6 +1367,10 @@ async fn execute_passthrough_loop(
                 }
             }
         };
+        // Genuine model-not-found 404s only occur on generation or `/models/` paths;
+        // other endpoints' 404s must never blacklist a model id.
+        let is_gen_or_model_path =
+            ctx.inspection.is_generation || ctx.path_and_query.contains("/models/");
         if status.is_success() {
             if ctx.inspection.is_load_code_assist {
                 let verif = extract_verification_required_from_load_code_assist(&resp_bytes);
@@ -1348,12 +1401,27 @@ async fn execute_passthrough_loop(
                 }
             }
 
-            if ctx.inspection.is_available_models
-                && let Some(models) = extract_available_models(&resp_bytes)
-            {
-                let mut store = ctx.state.store.write().await;
-                store.update_available_models(&snap.email, models);
-                save_store_if_owning(&ctx.state, &store).await;
+            if ctx.inspection.is_available_models {
+                let authoritative = is_authoritative_catalog_request(&ctx.req_headers);
+                let raw_catalog = serde_json::from_slice::<serde_json::Value>(&resp_bytes).ok();
+                let synthesized = {
+                    let mut store = ctx.state.store.write().await;
+                    if let Some(models) = extract_available_models(&resp_bytes) {
+                        store.update_model_catalog(&snap.email, models, raw_catalog, authoritative);
+                        save_store_if_owning(&ctx.state, &store).await;
+                    }
+                    // The serving account's fresh capture is already visible in
+                    // `accounts()`, so the union covers every non-banned tier.
+                    synthesize_union_catalog_response(
+                        &resp_bytes,
+                        store.accounts(),
+                        authoritative,
+                        now,
+                    )
+                };
+                if let Some(union_body) = synthesized {
+                    resp_bytes = union_body;
+                }
             }
 
             if ctx.inspection.is_quota_summary
@@ -1410,12 +1478,17 @@ async fn execute_passthrough_loop(
                         continue;
                     }
                     StreamVerdict::InBandQuotaError { cooldown, reason } => {
-                        let scope = ctx
-                            .inspection
-                            .model
-                            .as_deref()
-                            .map(|_| QuotaScope::Model)
-                            .unwrap_or(QuotaScope::Global);
+                        let scope = classify_quota_scope(&reason, ctx.inspection.model.as_deref());
+                        // When the in-band error omitted an explicit retry delay,
+                        // prefer the cached bucket reset over the generic fallback.
+                        let cooldown = if cooldown == ctx.state.config.default_quota_cooldown {
+                            snap.cached_reset_for_model(ctx.inspection.model.as_deref(), now)
+                                .filter(|&ts| ts > now)
+                                .map(|ts| Duration::from_secs(ts - now))
+                                .unwrap_or(cooldown)
+                        } else {
+                            cooldown
+                        };
                         handle_quota_hit(
                             &ctx.state,
                             &snap.email,
@@ -1473,8 +1546,8 @@ async fn execute_passthrough_loop(
             ctx.excluded.insert(snap.email);
             sleep_jitter(ctx.state.config.failover_jitter).await;
             continue;
-        } else if status == StatusCode::NOT_FOUND
-            && let Some(ref m) = ctx.inspection.model
+        } else if let Some(ref m) = ctx.inspection.model
+            && is_model_not_found_http_error(status, &resp_bytes, is_gen_or_model_path)
         {
             tracing::warn!(
                 account = %snap.email,
@@ -1491,7 +1564,7 @@ async fn execute_passthrough_loop(
             continue;
         } else if is_quota_http_error(status, &resp_bytes) {
             let now = now_unix();
-            let cached_reset = cached_reset_for(&snap, ctx.inspection.model.as_deref(), now);
+            let cached_reset = snap.cached_reset_for_model(ctx.inspection.model.as_deref(), now);
             let (cooldown, scope, reason) = parse_quota_cooldown(
                 &resp_headers,
                 &resp_bytes,
@@ -1571,15 +1644,6 @@ async fn mark_global_cooldown_and_save(
     let _ = store.save().await;
 }
 
-fn cached_reset_for(snap: &AccountSnapshot, model: Option<&str>, now: u64) -> Option<u64> {
-    let group = model.map(model_quota_group).unwrap_or("gemini");
-    snap.quota_buckets
-        .iter()
-        .filter(|b| crate::store::bucket_quota_group(&b.bucket_id) == group)
-        .filter_map(|b| b.reset_at_unix.filter(|&ts| ts > now))
-        .min()
-}
-
 async fn save_store_if_owning(state: &AppState, store: &AccountStore) {
     if !state.control.skips_disk_save() {
         let _ = store.save().await;
@@ -1657,20 +1721,24 @@ async fn handle_quota_hit(
     same_account_429_counts: &mut HashMap<String, u32>,
     excluded: &mut HashSet<String>,
 ) {
-    let retries = same_account_429_counts.entry(email.to_owned()).or_insert(0);
-    if *retries < state.config.same_account_429_retries {
-        *retries += 1;
-        let wait = jitter_duration(state.config.same_account_429_backoff);
-        tracing::info!(
-            account = %email,
-            model = ?model,
-            retry = *retries,
-            wait_ms = wait.as_millis(),
-            %reason,
-            "received 429; retrying same account after jittered backoff before switching (anti-probe)"
-        );
-        tokio::time::sleep(wait).await;
-        return;
+    // A hard group exhaustion ("Individual quota reached") cannot clear on a
+    // same-account retry, so it skips the anti-probe backoff and fails over at once.
+    if !matches!(scope, QuotaScope::Group(_)) {
+        let retries = same_account_429_counts.entry(email.to_owned()).or_insert(0);
+        if *retries < state.config.same_account_429_retries {
+            *retries += 1;
+            let wait = jitter_duration(state.config.same_account_429_backoff);
+            tracing::info!(
+                account = %email,
+                model = ?model,
+                retry = *retries,
+                wait_ms = wait.as_millis(),
+                %reason,
+                "received 429; retrying same account after jittered backoff before switching (anti-probe)"
+            );
+            tokio::time::sleep(wait).await;
+            return;
+        }
     }
 
     record_quota_cooldown(state, email, model, scope, cooldown, reason).await;
@@ -2012,4 +2080,190 @@ fn build_exhausted_response(
         }
     });
     (status, axum::Json(body)).into_response()
+}
+
+/// Reads `quotaInfo.remainingFraction` from a catalog model entry (number or string).
+fn quota_remaining_fraction(entry: &serde_json::Value) -> Option<f64> {
+    let raw = entry.get("quotaInfo")?.get("remainingFraction")?;
+    raw.as_f64()
+        .or_else(|| raw.as_str().and_then(|s| s.parse().ok()))
+}
+
+/// Returns the `"models"` object of a `fetchAvailableModels` catalog payload.
+fn catalog_models_map(
+    catalog: &serde_json::Value,
+) -> Option<&serde_json::Map<String, serde_json::Value>> {
+    catalog.get("models").and_then(serde_json::Value::as_object)
+}
+
+/// Merges every non-banned account's captured `fetchAvailableModels` catalog into a
+/// capability-union response for authoritative (CLI) callers.
+///
+/// No single tier advertises the pool's full model set — Ultra-only Carbon and Argon
+/// orchestrators, Pro-only G1 orchestrators, Free-only third-party ids — and the
+/// widest account may be temporarily cooled down when a narrower one answers the
+/// live call. The returned envelope (`defaultAgentModelId`, `agentModelSorts`,
+/// `groupedModels`, `tieredModelIds`, ...) borrows the captured catalog holding the
+/// most enabled models; its `"models"` map unions every captured definition with
+/// enabled entries winning over `*-disabled` placeholders, `quotaInfo` reflecting
+/// the healthiest currently eligible account, family placeholders superseded by a
+/// live sibling dropped, and entries every advertising account has since 404-marked
+/// removed. Returns `None` unless the request is authoritative and the live body is
+/// a JSON object carrying a `"models"` object.
+fn synthesize_union_catalog_response(
+    live_body: &Bytes,
+    accounts: &[AccountRecord],
+    authoritative_req: bool,
+    now: u64,
+) -> Option<Bytes> {
+    if !authoritative_req {
+        return None;
+    }
+    let live: serde_json::Value = serde_json::from_slice(live_body).ok()?;
+    if !matches!(live.get("models"), Some(serde_json::Value::Object(_))) {
+        return None;
+    }
+
+    let count_enabled = |catalog: &serde_json::Value| -> usize {
+        catalog_models_map(catalog)
+            .map(|models| {
+                models
+                    .iter()
+                    .filter(|(k, e)| !is_disabled_model_entry(normalize_model_id(k), e))
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+
+    // Base envelope: the captured catalog with the most enabled models (e.g. an
+    // Ultra account's), falling back to the live body on ties or when no account
+    // carries a captured catalog.
+    let mut base = live.clone();
+    let mut best = count_enabled(&live);
+    for acc in accounts {
+        if acc.disabled_kind == Some(DisableKind::Banned) {
+            continue;
+        }
+        let Some(catalog) = acc
+            .catalog_response
+            .as_ref()
+            .filter(|c| catalog_models_map(c).is_some())
+        else {
+            continue;
+        };
+        let n = count_enabled(catalog);
+        if n > best {
+            best = n;
+            base = catalog.clone();
+        }
+    }
+
+    let mut merged = catalog_models_map(&base).cloned().unwrap_or_default();
+
+    // An account "advertised" a model id when it appeared in its captured catalog,
+    // whether enabled (`available_models`) or as a raw catalog key.
+    let advertised = |acc: &AccountRecord, norm_id: &str| -> bool {
+        acc.available_models
+            .as_ref()
+            .is_some_and(|set| set.contains(norm_id))
+            || acc
+                .catalog_response
+                .as_ref()
+                .and_then(|c| catalog_models_map(c))
+                .is_some_and(|models| models.keys().any(|k| normalize_model_id(k) == norm_id))
+    };
+    merged.retain(|k, _| {
+        let norm_id = normalize_model_id(k);
+        let mut ever_advertised = false;
+        let mut all_unsupported = true;
+        for acc in accounts
+            .iter()
+            .filter(|acc| acc.disabled_kind != Some(DisableKind::Banned))
+        {
+            if !advertised(acc, norm_id) {
+                continue;
+            }
+            ever_advertised = true;
+            all_unsupported &= acc.unsupported_models.contains(norm_id);
+        }
+        // Drop the entry only when every account that ever advertised it has
+        // since 404-marked the model unsupported.
+        !ever_advertised || !all_unsupported
+    });
+
+    // Union definitions across catalogs: enabled beats disabled, and a healthier
+    // eligible account donates its `quotaInfo` for shared models.
+    for acc in accounts {
+        if acc.disabled_kind == Some(DisableKind::Banned) {
+            continue;
+        }
+        let Some(models) = acc
+            .catalog_response
+            .as_ref()
+            .and_then(|c| catalog_models_map(c))
+        else {
+            continue;
+        };
+        let donates_quota = !acc.is_account_disabled_at(now) && !acc.pending_recovery_test;
+        for (raw_key, entry) in models {
+            let norm_id = normalize_model_id(raw_key);
+            if acc.unsupported_models.contains(norm_id) {
+                continue;
+            }
+            let cand_disabled = is_disabled_model_entry(norm_id, entry);
+            let Some(existing_key) = merged
+                .get_key_value(raw_key)
+                .or_else(|| merged.get_key_value(norm_id))
+                .map(|(k, _)| k.clone())
+            else {
+                merged.insert(raw_key.clone(), entry.clone());
+                continue;
+            };
+            let existing = &merged[&existing_key];
+            let existing_disabled =
+                is_disabled_model_entry(normalize_model_id(&existing_key), existing);
+            if existing_disabled && !cand_disabled {
+                merged.insert(existing_key, entry.clone());
+                continue;
+            }
+            if existing_disabled
+                || cand_disabled
+                || !donates_quota
+                || quota_remaining_fraction(entry).unwrap_or(f64::NEG_INFINITY)
+                    <= quota_remaining_fraction(existing).unwrap_or(f64::NEG_INFINITY)
+            {
+                continue;
+            }
+            if let Some(quota_info) = entry.get("quotaInfo")
+                && let Some(existing_obj) = merged
+                    .get_mut(&existing_key)
+                    .and_then(|e| e.as_object_mut())
+            {
+                existing_obj.insert("quotaInfo".to_owned(), quota_info.clone());
+            }
+        }
+    }
+
+    // Strip `*-disabled` family placeholders a live family member supersedes
+    // (`gemini-4-carbon-disabled` vanishes once `gemini-4-carbon-high` is merged).
+    let superseded: Vec<String> = merged
+        .keys()
+        .filter_map(|dk| {
+            dk.strip_suffix("-disabled")
+                .map(|family| (dk.clone(), family.to_owned()))
+        })
+        .filter(|(_, family)| {
+            merged.iter().any(|(k, e)| {
+                k.starts_with(family.as_str()) && !is_disabled_model_entry(normalize_model_id(k), e)
+            })
+        })
+        .map(|(dk, _)| dk)
+        .collect();
+    for dk in superseded {
+        merged.remove(&dk);
+    }
+
+    base.as_object_mut()?
+        .insert("models".to_owned(), serde_json::Value::Object(merged));
+    serde_json::to_vec(&base).ok().map(Bytes::from)
 }
