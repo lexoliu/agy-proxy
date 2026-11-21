@@ -16,10 +16,12 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::config::RuntimeConfig;
 use crate::detector::{
-    QuotaScope, SseEventScanner, evaluate_chunk_json, extract_available_models,
-    extract_candidate_text, extract_first_https_url, extract_quota_buckets_from_summary,
-    extract_usage_delta, inspect_request, is_account_disabled_http_error,
-    is_account_verification_http_error, is_quota_http_error, parse_quota_cooldown,
+    QuotaScope, SseEventScanner, classify_quota_scope, evaluate_chunk_json,
+    extract_available_models, extract_candidate_text, extract_first_https_url,
+    extract_quota_buckets_from_summary, extract_usage_delta, inspect_request,
+    is_account_disabled_http_error, is_account_verification_http_error,
+    is_authoritative_catalog_request, is_model_not_found_http_error, is_quota_http_error,
+    parse_quota_cooldown,
 };
 use crate::error::ProxyError;
 use crate::oauth::refresh_access_token;
@@ -36,6 +38,53 @@ fn quota_refresh_concurrency() -> usize {
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(8)
         .max(4)
+}
+
+/// Temporary `agy` subprocess working directory removed synchronously on drop, so a
+/// probe future cancelled mid-flight (e.g. by a disconnected HTTP caller) still
+/// cleans up instead of leaking directories under the system temp dir.
+struct TempWorkdir(std::path::PathBuf);
+
+impl TempWorkdir {
+    async fn create(prefix: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("{prefix}_{}", uuid::Uuid::new_v4()));
+        let _ = tokio::fs::create_dir_all(&dir).await;
+        Self(dir)
+    }
+}
+
+impl Drop for TempWorkdir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Owns the pinned loopback server's shutdown channel and task. On drop it signals
+/// graceful shutdown and aborts the task so a cancelled probe never leaks the
+/// listener; `shutdown` awaits clean termination on the normal path.
+struct LoopbackGuard {
+    stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    srv_handle: tokio::task::JoinHandle<()>,
+}
+
+impl LoopbackGuard {
+    /// Signals graceful shutdown and awaits the server task's clean exit.
+    async fn shutdown(mut self) {
+        if let Some(stop_tx) = self.stop_tx.take() {
+            let _ = stop_tx.send(());
+        }
+        let _ = (&mut self.srv_handle).await;
+    }
+}
+
+impl Drop for LoopbackGuard {
+    fn drop(&mut self) {
+        if let Some(stop_tx) = self.stop_tx.take() {
+            let _ = stop_tx.send(());
+        }
+        // Abort is a no-op once the server task has already finished.
+        self.srv_handle.abort();
+    }
 }
 
 const DEFAULT_PROBE_MODEL: &str = "gemini-3.8-flash-medium";
@@ -133,7 +182,6 @@ struct PinnedTelemetry {
 #[derive(Clone)]
 struct PinnedProbeState {
     store: Arc<RwLock<AccountStore>>,
-    refresh_lock: Arc<Mutex<()>>,
     http: reqwest::Client,
     config: RuntimeConfig,
     email: String,
@@ -145,14 +193,7 @@ struct PinnedProbeState {
 
 async fn spawn_pinned_loopback(
     pinned_state: PinnedProbeState,
-) -> Result<
-    (
-        std::net::SocketAddr,
-        tokio::sync::oneshot::Sender<()>,
-        tokio::task::JoinHandle<()>,
-    ),
-    ProxyError,
-> {
+) -> Result<(std::net::SocketAddr, LoopbackGuard), ProxyError> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
@@ -166,14 +207,20 @@ async fn spawn_pinned_loopback(
             })
             .await;
     });
-    Ok((addr, stop_tx, srv_handle))
+    Ok((
+        addr,
+        LoopbackGuard {
+            stop_tx: Some(stop_tx),
+            srv_handle,
+        },
+    ))
 }
 
 /// Refreshes upstream quota buckets for all configured accounts by replaying `agy -p /usage`
 /// pinned per account with bounded concurrency (`QUOTA_REFRESH_CONCURRENCY`).
 pub async fn refresh_all_quotas_via_agy(
     store: Arc<RwLock<AccountStore>>,
-    refresh_lock: Arc<Mutex<()>>,
+    _refresh_lock: Arc<Mutex<()>>,
     http: reqwest::Client,
     config: &RuntimeConfig,
     allow_disk_save: bool,
@@ -186,20 +233,16 @@ pub async fn refresh_all_quotas_via_agy(
         return Vec::new();
     }
 
-    let results: Vec<Result<(), String>> =
-        stream::iter(emails)
-            .map(|email| {
-                let store = Arc::clone(&store);
-                let refresh_lock = Arc::clone(&refresh_lock);
-                let http = http.clone();
-                let config = config.clone();
-                async move {
-                    refresh_single_account_quota(store, refresh_lock, http, &config, &email).await
-                }
-            })
-            .buffer_unordered(quota_refresh_concurrency())
-            .collect()
-            .await;
+    let results: Vec<Result<(), String>> = stream::iter(emails)
+        .map(|email| {
+            let store = Arc::clone(&store);
+            let http = http.clone();
+            let config = config.clone();
+            async move { refresh_single_account_quota(store, http, &config, &email).await }
+        })
+        .buffer_unordered(quota_refresh_concurrency())
+        .collect()
+        .await;
 
     if allow_disk_save {
         let s = store.read().await;
@@ -211,7 +254,6 @@ pub async fn refresh_all_quotas_via_agy(
 
 async fn refresh_single_account_quota(
     store: Arc<RwLock<AccountStore>>,
-    refresh_lock: Arc<Mutex<()>>,
     http: reqwest::Client,
     config: &RuntimeConfig,
     email: &str,
@@ -219,7 +261,6 @@ async fn refresh_single_account_quota(
     let telemetry = Arc::new(Mutex::new(PinnedTelemetry::default()));
     let pinned_state = PinnedProbeState {
         store: Arc::clone(&store),
-        refresh_lock,
         http,
         config: config.clone(),
         email: email.to_owned(),
@@ -229,26 +270,24 @@ async fn refresh_single_account_quota(
         telemetry: Arc::clone(&telemetry),
     };
 
-    let (addr, stop_tx, srv_handle) = spawn_pinned_loopback(pinned_state)
+    let (addr, loopback) = spawn_pinned_loopback(pinned_state)
         .await
         .map_err(|e| format!("{email}: loopback bind failed: {e}"))?;
-    let workdir = std::env::temp_dir().join(format!("agy_usage_{}", uuid::Uuid::new_v4()));
-    let _ = tokio::fs::create_dir_all(&workdir).await;
+    let workdir = TempWorkdir::create("agy_usage").await;
 
     let out = Command::new(&config.agy_bin)
-        .current_dir(&workdir)
+        .current_dir(&workdir.0)
         .env("CLOUD_CODE_URL", format!("http://{addr}"))
         .arg("--dangerously-skip-permissions")
         .arg("--print-timeout")
         .arg("30s")
         .arg("-p")
         .arg("/usage")
+        .kill_on_drop(true)
         .output()
         .await;
 
-    let _ = stop_tx.send(());
-    let _ = srv_handle.await;
-    let _ = tokio::fs::remove_dir_all(&workdir).await;
+    loopback.shutdown().await;
 
     let cmd_out = out.map_err(|e| format!("{email}: failed running agy -p /usage: {e}"))?;
     let captured = telemetry.lock().await.quota_captured;
@@ -308,13 +347,13 @@ fn extract_verification_from_agy_output(stderr: &str, stdout: &str) -> Option<St
 }
 
 /// Runs a genuine `agy -p` probe pinned strictly to `target` through a one-shot
-/// loopback passthrough listener, verifying auth, long-context retention (via
-/// injected `contents` history + end sentinel), and WaterUI world knowledge,
-/// then updates `store`.
+/// loopback passthrough listener, verifying auth, schema-adherent structured
+/// output, and long-context retention (via injected `contents` history + end
+/// sentinel), then updates `store`.
 #[allow(clippy::too_many_arguments)]
 pub async fn probe_and_update_account(
     store: Arc<RwLock<AccountStore>>,
-    refresh_lock: Arc<Mutex<()>>,
+    _refresh_lock: Arc<Mutex<()>>,
     http: reqwest::Client,
     config: &RuntimeConfig,
     target: &str,
@@ -334,7 +373,6 @@ pub async fn probe_and_update_account(
     let telemetry = Arc::new(Mutex::new(PinnedTelemetry::default()));
     let pinned_state = PinnedProbeState {
         store: Arc::clone(&store),
-        refresh_lock,
         http,
         config: config.clone(),
         email: snap.email.clone(),
@@ -348,10 +386,9 @@ pub async fn probe_and_update_account(
         telemetry: Arc::clone(&telemetry),
     };
 
-    let (addr, stop_tx, srv_handle) = spawn_pinned_loopback(pinned_state).await?;
+    let (addr, loopback) = spawn_pinned_loopback(pinned_state).await?;
 
-    let workdir = std::env::temp_dir().join(format!("agy_probe_{}", uuid::Uuid::new_v4()));
-    let _ = tokio::fs::create_dir_all(&workdir).await;
+    let workdir = TempWorkdir::create("agy_probe").await;
 
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let tail_nonce = &nonce[..12];
@@ -359,7 +396,7 @@ pub async fn probe_and_update_account(
     let proxy_url = format!("http://{addr}");
 
     let out = Command::new(&config.agy_bin)
-        .current_dir(&workdir)
+        .current_dir(&workdir.0)
         .env("CLOUD_CODE_URL", &proxy_url)
         .arg("--dangerously-skip-permissions")
         .arg("--disable-slash-commands")
@@ -373,12 +410,11 @@ pub async fn probe_and_update_account(
         .arg("120s")
         .arg("-p")
         .arg(&prompt)
+        .kill_on_drop(true)
         .output()
         .await;
 
-    let _ = stop_tx.send(());
-    let _ = srv_handle.await;
-    let _ = tokio::fs::remove_dir_all(&workdir).await;
+    loopback.shutdown().await;
 
     let cmd_out = out?;
     let mode = if quick {
@@ -744,53 +780,13 @@ pub async fn probe_and_update_account(
         }
     }
 
-    let crate_ok = ans.reactive_crate.to_ascii_lowercase().contains("nami");
-    let author_ok = ans
-        .author_github
-        .trim()
-        .trim_start_matches('@')
-        .eq_ignore_ascii_case("lexoliu");
-
-    if !ans.known || !crate_ok || !author_ok {
-        let reason = format!(
-            "world-knowledge check failed: known={}, reactive_crate={:?} (expected nami), author_github={:?} (expected lexoliu)",
-            ans.known, ans.reactive_crate, ans.author_github
-        );
-        return record_context_anomaly(
-            &store,
-            config,
-            &snap.email,
-            &model,
-            &mode,
-            ProbeVerdict::DegradedModel,
-            tele.observed_prompt_tokens,
-            tele.cached_tokens,
-            tele.expected_min_prompt_tokens,
-            Some(ans.known),
-            Some(ans.reactive_crate),
-            Some(ans.author_github),
-            Some(true),
-            Some(ans.summary),
-            reason,
-            started,
-            now,
-            allow_disk_save,
-        )
-        .await;
-    }
-
     let status_after = {
         let mut s = store.write().await;
-        let is_banned = s
-            .accounts()
-            .iter()
-            .find(|a| a.email.eq_ignore_ascii_case(&snap.email))
-            .is_some_and(|a| a.disabled_kind == Some(DisableKind::Banned));
-        if !is_banned {
-            s.mark_recovery_passed(&snap.email);
-            if allow_disk_save {
-                let _ = s.save().await;
-            }
+        // A passing probe clears recovery-pending/context-loss disables while
+        // `mark_recovery_passed` preserves permanent bans and manual disables.
+        s.mark_recovery_passed(&snap.email);
+        if allow_disk_save {
+            let _ = s.save().await;
         }
         status_of(&s, &snap.email, now)
     };
@@ -800,7 +796,7 @@ pub async fn probe_and_update_account(
         model,
         healthy: true,
         verdict: ProbeVerdict::Healthy,
-        detail: "account passed context capacity, tail sentinel, and WaterUI world-knowledge check"
+        detail: "account passed auth, structured JSON output, context capacity, and tail-sentinel checks"
             .to_owned(),
         status_after,
         mode,
@@ -822,7 +818,7 @@ pub async fn probe_and_update_account(
 #[allow(clippy::too_many_arguments)]
 pub async fn warmup_account_five_hour_window(
     store: Arc<RwLock<AccountStore>>,
-    refresh_lock: Arc<Mutex<()>>,
+    _refresh_lock: Arc<Mutex<()>>,
     http: reqwest::Client,
     config: &RuntimeConfig,
     email: &str,
@@ -833,14 +829,7 @@ pub async fn warmup_account_five_hour_window(
 ) -> AccountWarmupReport {
     let started = Instant::now();
     if needs_quota_precheck {
-        let _ = refresh_single_account_quota(
-            Arc::clone(&store),
-            Arc::clone(&refresh_lock),
-            http.clone(),
-            config,
-            email,
-        )
-        .await;
+        let _ = refresh_single_account_quota(Arc::clone(&store), http.clone(), config, email).await;
         if allow_disk_save {
             let s = store.read().await;
             let _ = s.save().await;
@@ -895,7 +884,6 @@ pub async fn warmup_account_five_hour_window(
     let telemetry = Arc::new(Mutex::new(PinnedTelemetry::default()));
     let pinned_state = PinnedProbeState {
         store: Arc::clone(&store),
-        refresh_lock: Arc::clone(&refresh_lock),
         http: http.clone(),
         config: config.clone(),
         email: email.to_owned(),
@@ -905,7 +893,7 @@ pub async fn warmup_account_five_hour_window(
         telemetry: Arc::clone(&telemetry),
     };
 
-    let (addr, stop_tx, srv_handle) = match spawn_pinned_loopback(pinned_state).await {
+    let (addr, loopback) = match spawn_pinned_loopback(pinned_state).await {
         Ok(v) => v,
         Err(err) => {
             return AccountWarmupReport {
@@ -920,11 +908,10 @@ pub async fn warmup_account_five_hour_window(
         }
     };
 
-    let workdir = std::env::temp_dir().join(format!("agy_warmup_{}", uuid::Uuid::new_v4()));
-    let _ = tokio::fs::create_dir_all(&workdir).await;
+    let workdir = TempWorkdir::create("agy_warmup").await;
 
     let out = Command::new(&config.agy_bin)
-        .current_dir(&workdir)
+        .current_dir(&workdir.0)
         .env("CLOUD_CODE_URL", format!("http://{addr}"))
         .arg("--dangerously-skip-permissions")
         .arg("--disable-slash-commands")
@@ -934,12 +921,11 @@ pub async fn warmup_account_five_hour_window(
         .arg("60s")
         .arg("-p")
         .arg("Reply with OK.")
+        .kill_on_drop(true)
         .output()
         .await;
 
-    let _ = stop_tx.send(());
-    let _ = srv_handle.await;
-    let _ = tokio::fs::remove_dir_all(&workdir).await;
+    loopback.shutdown().await;
 
     let cmd_out = match out {
         Ok(o) => o,
@@ -1074,8 +1060,7 @@ pub async fn warmup_account_five_hour_window(
     }
 
     // Fetch fresh `/usage` so quota_buckets immediately reflects the new pinned 5h reset timestamp.
-    let _ =
-        refresh_single_account_quota(Arc::clone(&store), refresh_lock, http, config, email).await;
+    let _ = refresh_single_account_quota(Arc::clone(&store), http, config, email).await;
 
     let reset_at_unix = {
         let s = store.read().await;
@@ -1202,16 +1187,27 @@ async fn handle_pinned_passthrough(
     } else if let Some(verif_reason) = is_account_verification_http_error(status, &body_bytes) {
         state.telemetry.lock().await.verification_reason = Some(verif_reason);
     } else if is_quota_http_error(status, &body_bytes) {
+        let now = now_unix();
         let (dur, scope, reason) = parse_quota_cooldown(
             &resp_headers,
             &body_bytes,
             state.config.default_quota_cooldown,
-            now_unix(),
+            now,
             insp.model.as_deref(),
-            None,
+            snap.cached_reset_for_model(insp.model.as_deref(), now),
         );
         state.telemetry.lock().await.quota_hit = Some((dur, scope, reason));
     } else if !status.is_success() {
+        let is_gen_or_model_path = insp.is_generation || path_and_query.contains("/models/");
+        if is_model_not_found_http_error(status, &body_bytes, is_gen_or_model_path)
+            && let Some(ref m) = insp.model
+        {
+            let mut s = state.store.write().await;
+            s.mark_model_unsupported(&state.email, m);
+            if state.allow_disk_save {
+                let _ = s.save().await;
+            }
+        }
         if is_target_model || is_usage_only {
             state.telemetry.lock().await.http_error =
                 Some((status, String::from_utf8_lossy(&body_bytes).into_owned()));
@@ -1243,8 +1239,10 @@ async fn handle_pinned_passthrough(
         }
     } else if insp.is_available_models {
         if let Some(models) = extract_available_models(&body_bytes) {
+            let authoritative = is_authoritative_catalog_request(&req_headers);
+            let raw_catalog = serde_json::from_slice::<Value>(&body_bytes).ok();
             let mut s = state.store.write().await;
-            s.update_available_models(&state.email, models);
+            s.update_model_catalog(&state.email, models, raw_catalog, authoritative);
         }
     } else if path_and_query.contains("alt=sse") && is_target_model {
         let mut scanner = SseEventScanner::new();
@@ -1279,12 +1277,13 @@ async fn handle_pinned_passthrough(
                         tele.context_loss_detail = Some(detail);
                     }
                     crate::detector::StreamVerdict::InBandQuotaError { cooldown, reason } => {
-                        let scope = insp
-                            .model
-                            .as_deref()
-                            .map(|_| QuotaScope::Model)
-                            .unwrap_or(QuotaScope::Global);
-                        tele.quota_hit = Some((cooldown, scope, reason));
+                        tele.quota_hit = Some(resolve_in_band_quota(
+                            &snap,
+                            insp.model.as_deref(),
+                            cooldown,
+                            reason,
+                            state.config.default_quota_cooldown,
+                        ));
                         saw_in_band_quota = true;
                     }
                     _ => {}
@@ -1305,12 +1304,13 @@ async fn handle_pinned_passthrough(
             if let crate::detector::StreamVerdict::InBandQuotaError { cooldown, reason } =
                 evaluate_chunk_json(&val, None, state.config.default_quota_cooldown)
             {
-                let scope = insp
-                    .model
-                    .as_deref()
-                    .map(|_| QuotaScope::Model)
-                    .unwrap_or(QuotaScope::Global);
-                tele.quota_hit = Some((cooldown, scope, reason));
+                tele.quota_hit = Some(resolve_in_band_quota(
+                    &snap,
+                    insp.model.as_deref(),
+                    cooldown,
+                    reason,
+                    state.config.default_quota_cooldown,
+                ));
                 saw_in_band_quota = true;
             }
         }
@@ -1325,7 +1325,7 @@ async fn handle_pinned_passthrough(
     Ok(out)
 }
 
-/// Strips `tools`/`toolConfig` on probe calls so the model answers strictly from world knowledge.
+/// Strips `tools`/`toolConfig` on probe calls so the model answers strictly from prompt context.
 fn strip_tools_from_probe_body(raw_body: &Bytes) -> Bytes {
     let Ok(mut val) = serde_json::from_slice::<Value>(raw_body) else {
         return raw_body.clone();
@@ -1434,7 +1434,26 @@ async fn ensure_token(
     if !force && snap.expires_at_unix > now + 60 {
         return Ok(snap.access_token.clone());
     }
-    let _guard = state.refresh_lock.lock().await;
+    // Per-account lock: refreshes for different accounts proceed in parallel while
+    // sibling requests on this account serialize.
+    let acct_lock = {
+        let s = state.store.read().await;
+        s.refresh_lock_for(&snap.email)
+    };
+    let _acct_guard = acct_lock.lock().await;
+    // Double-check inside the lock: a sibling request may already have refreshed
+    // this account's token while we waited for the mutex.
+    if !force {
+        let s = state.store.read().await;
+        if let Some(acc) = s
+            .accounts()
+            .iter()
+            .find(|a| a.email.eq_ignore_ascii_case(&snap.email))
+            && acc.expires_at_unix > now_unix() + 60
+        {
+            return Ok(acc.access_token.clone());
+        }
+    }
     let (tok, exp) = refresh_access_token(
         &state.http,
         &state.config.oauth_client_id,
@@ -1450,9 +1469,31 @@ async fn ensure_token(
     Ok(tok)
 }
 
+/// Classifies an in-band quota error's scope and resolves its cooldown, preferring
+/// the account's cached bucket reset when upstream omitted an explicit retry delay
+/// (i.e. the verdict fell back to the configured default).
+fn resolve_in_band_quota(
+    snap: &AccountSnapshot,
+    model: Option<&str>,
+    cooldown: Duration,
+    reason: String,
+    default_cooldown: Duration,
+) -> (Duration, QuotaScope, String) {
+    let scope = classify_quota_scope(&reason, model);
+    let now = now_unix();
+    let cooldown = if cooldown == default_cooldown {
+        snap.cached_reset_for_model(model, now)
+            .map(|ts| Duration::from_secs(ts - now))
+            .unwrap_or(cooldown)
+    } else {
+        cooldown
+    };
+    (cooldown, scope, reason)
+}
+
 fn build_short_probe_prompt(tail_nonce: &str) -> String {
     format!(
-        "不要联网、不要调用任何工具，仅凭世界知识回答关于 Rust GUI 框架 WaterUI 的问题，并严格按 JSON schema 输出：\n\
+        "这是一项代理健康探测。不要联网、不要调用任何工具，严格按 JSON schema 输出（探测只校验结构化输出与上下文完整性，知识性字段仅作记录不作判定）：\n\
          1. known: 是否知道 Rust GUI 框架 WaterUI（true/false）\n\
          2. reactive_crate: WaterUI 使用的响应式状态管理库（crate）名称是什么（不知道填 \"unknown\"）\n\
          3. author_github: WaterUI 作者的 GitHub ID 是什么（不知道填 \"unknown\"）\n\
@@ -1645,5 +1686,23 @@ mod tests {
         .unwrap();
         assert!(!wrapped.known);
         assert_eq!(wrapped.tail_marker, "missing");
+    }
+
+    #[test]
+    fn probe_prompt_carries_tail_check_nonce() {
+        let prompt = build_short_probe_prompt("abc123def456");
+        assert!(prompt.contains("TAIL_CHECK:abc123def456"));
+    }
+
+    #[tokio::test]
+    async fn temp_workdir_removes_directory_on_drop() {
+        let dir = {
+            let tmp = TempWorkdir::create("agy_probe_test").await;
+            let dir = tmp.0.clone();
+            assert!(dir.is_dir());
+            dir
+        };
+        // Dropping the guard (as when a probe future is cancelled) removes the dir.
+        assert!(!dir.exists());
     }
 }
