@@ -239,6 +239,10 @@ pub struct AccountRecord {
     /// Model ids this account advertised via `fetchAvailableModels` (`None` = not yet observed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub available_models: Option<BTreeSet<String>>,
+    /// Raw `fetchAvailableModels` JSON payload from the last authoritative catalog
+    /// capture, kept for downstream union catalog synthesis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_response: Option<serde_json::Value>,
     /// Model ids that returned upstream 404 NOT_FOUND on this account's tier.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub unsupported_models: BTreeSet<String>,
@@ -291,6 +295,28 @@ pub fn bucket_quota_group(bucket_id: &str) -> &'static str {
 
 /// All upstream quota bucket groups tracked for per-group cooldowns.
 pub const QUOTA_GROUPS: &[&str] = &["gemini", "argon", "3p"];
+
+/// Returns true when the observed `buckets` carry a dedicated Argon pool
+/// (`gemini-argon-wtu-weekly`). Only Pro accounts have one; on Ultra and Free
+/// tiers Argon models draw from the shared `gemini` buckets instead.
+pub fn has_dedicated_argon_bucket(buckets: &[QuotaBucket]) -> bool {
+    buckets
+        .iter()
+        .any(|b| bucket_quota_group(&b.bucket_id) == "argon")
+}
+
+/// Returns the quota group that actually serves `model` given the account's observed
+/// `buckets`. Argon models map to `gemini` once `/usage` has shown the account's tier
+/// carries no dedicated Argon bucket; before any bucket observation the raw group is
+/// kept so Argon eligibility is not confused with `gemini` exhaustion.
+pub fn effective_quota_group_for_buckets(model: &str, buckets: &[QuotaBucket]) -> &'static str {
+    let raw = model_quota_group(model);
+    if raw == "argon" && !buckets.is_empty() && !has_dedicated_argon_bucket(buckets) {
+        "gemini"
+    } else {
+        raw
+    }
+}
 
 /// Formats a duration in seconds compactly (`6d22h`, `4h25m`, `12m30s`, `42s`).
 pub fn format_duration_compact(secs: u64) -> String {
@@ -345,12 +371,14 @@ impl AccountRecord {
 
     /// Returns the latest active cooldown timestamp for `model` on this account, if any.
     pub fn cooldown_until_for(&self, model: &str, now: u64) -> Option<u64> {
-        let group = model_quota_group(model);
-        let group_until = self
-            .group_cooldowns
-            .get(group)
+        let raw_group = model_quota_group(model);
+        let effective_group = effective_quota_group_for_buckets(model, &self.quota_buckets);
+        let group_until = [raw_group, effective_group]
+            .into_iter()
+            .filter_map(|g| self.group_cooldowns.get(g))
             .map(|c| c.until_unix)
-            .filter(|&u| u > now);
+            .filter(|&u| u > now)
+            .max();
         let model_until = self
             .model_cooldowns
             .get(model)
@@ -477,6 +505,12 @@ impl AccountRecord {
             .iter()
             .find(|b| b.bucket_id == bucket_5h_id)
         else {
+            // `/usage` already reported this account's buckets and the tier simply has
+            // no 5h rolling window for the group (e.g. Free's weekly-only quotas), so
+            // there is no idle window to warm up. Empty buckets mean never probed.
+            if !self.quota_buckets.is_empty() {
+                return FiveHourWindowState::Ineligible;
+            }
             return FiveHourWindowState::NeedsRefresh {
                 needs_quota_precheck: true,
             };
@@ -663,13 +697,32 @@ impl AccountRecord {
     }
 
     /// Finds the earliest future reset timestamp among cached buckets matching `group`.
+    /// `argon` falls back to `gemini` buckets on tiers with no dedicated Argon pool.
     pub fn cached_group_reset_at(&self, group: &str, now: u64) -> Option<u64> {
-        self.quota_buckets
-            .iter()
-            .filter(|b| bucket_quota_group(&b.bucket_id) == group)
-            .filter_map(|b| b.reset_at_unix.filter(|&ts| ts > now))
-            .min()
+        cached_group_reset_in(&self.quota_buckets, group, now)
     }
+
+    /// Returns the earliest future cached bucket reset for the quota group serving
+    /// `model` (`"gemini"` when `model` is `None`), honoring the Argon tier fallback.
+    pub fn cached_reset_for_model(&self, model: Option<&str>, now: u64) -> Option<u64> {
+        self.cached_group_reset_at(model.map(model_quota_group).unwrap_or("gemini"), now)
+    }
+}
+
+/// Finds the earliest future reset timestamp among `buckets` matching `group`,
+/// mapping `argon` to `gemini` when the observed tier has no dedicated Argon bucket.
+fn cached_group_reset_in(buckets: &[QuotaBucket], group: &str, now: u64) -> Option<u64> {
+    let effective =
+        if group == "argon" && !buckets.is_empty() && !has_dedicated_argon_bucket(buckets) {
+            "gemini"
+        } else {
+            group
+        };
+    buckets
+        .iter()
+        .filter(|b| bucket_quota_group(&b.bucket_id) == effective)
+        .filter_map(|b| b.reset_at_unix.filter(|&ts| ts > now))
+        .min()
 }
 
 /// Renders a 14-cell quota progress bar (`████████████░░`) for `remaining_fraction` in `0.0..=1.0`.
@@ -794,6 +847,16 @@ impl AccountSnapshot {
             project_id: rec.project_id.clone(),
             quota_buckets: rec.quota_buckets.clone(),
         }
+    }
+
+    /// Returns the earliest future cached bucket reset for the quota group serving
+    /// `model` (`"gemini"` when `model` is `None`), honoring the Argon tier fallback.
+    pub fn cached_reset_for_model(&self, model: Option<&str>, now: u64) -> Option<u64> {
+        cached_group_reset_in(
+            &self.quota_buckets,
+            model.map(model_quota_group).unwrap_or("gemini"),
+            now,
+        )
     }
 }
 
@@ -1067,7 +1130,26 @@ impl AccountStore {
             });
         }
 
-        let any_disabled = self.accounts.iter().any(|a| a.is_account_disabled_at(now));
+        // Permanently banned accounts can never serve another request, so they must
+        // not distort the error classification for the rest of the pool.
+        let non_banned: Vec<&AccountRecord> = self
+            .accounts
+            .iter()
+            .filter(|a| a.disabled_kind != Some(DisableKind::Banned))
+            .collect();
+        let all_unsupported = model.is_some_and(|m| {
+            !non_banned.is_empty() && non_banned.iter().all(|a| !a.supports_model(m))
+        });
+        // Every capable non-banned account failed selection solely on quota cooldowns
+        // (or exclusion): no disabled or recovery-pending account among them.
+        let all_quota_only = {
+            let mut capable = non_banned
+                .iter()
+                .filter(|a| model.is_none_or(|m| a.supports_model(m)))
+                .peekable();
+            capable.peek().is_some()
+                && capable.all(|a| !a.is_account_disabled_at(now) && !a.pending_recovery_test)
+        };
         let details: Vec<String> = self
             .accounts
             .iter()
@@ -1086,9 +1168,8 @@ impl AccountStore {
             .collect();
 
         Err(SelectionFailure {
-            all_quota_only: !any_disabled,
-            all_unsupported: model
-                .is_some_and(|m| self.accounts.iter().all(|a| !a.supports_model(m))),
+            all_quota_only,
+            all_unsupported,
             summary: details.join("; "),
         })
     }
@@ -1154,8 +1235,25 @@ impl AccountStore {
             }
             record.usage = slot.usage.clone();
             record.quota_buckets = slot.quota_buckets.clone();
-            record.available_models = slot.available_models.clone();
-            record.unsupported_models = slot.unsupported_models.clone();
+            // Catalog validity is scoped to the account tier: keep the old capture only
+            // when the incoming record agrees on the tier, or when it carries no tier at
+            // all (a fresh OAuth record adopts the slot's observed tier, so the next
+            // loadCodeAssist still compares against it and invalidates on plan changes).
+            // A slot whose tier was never observed leaves the old catalog's provenance
+            // unverifiable, so it must not survive a re-login either.
+            let keep_slot_catalog = match (&record.account_tier, &slot.account_tier) {
+                (Some(new_tier), Some(old_tier)) => new_tier == old_tier,
+                (None, Some(_)) => true,
+                (_, None) => false,
+            };
+            if keep_slot_catalog {
+                if record.account_tier.is_none() {
+                    record.account_tier = slot.account_tier.clone();
+                }
+                record.available_models = slot.available_models.clone();
+                record.catalog_response = slot.catalog_response.clone();
+                record.unsupported_models = slot.unsupported_models.clone();
+            }
             record.five_hour_window_until = slot.five_hour_window_until.clone();
             *slot = record;
             return idx;
@@ -1193,9 +1291,7 @@ impl AccountStore {
         if acc.account_tier.as_deref() == Some(tier) {
             return false;
         }
-        if let Some(old) = acc.account_tier.take()
-            && (acc.available_models.is_some() || !acc.unsupported_models.is_empty())
-        {
+        if let Some(old) = acc.account_tier.take() {
             tracing::info!(
                 %email,
                 old_tier = %old,
@@ -1203,19 +1299,52 @@ impl AccountStore {
                 "account tier changed; invalidating captured model catalog"
             );
             acc.available_models = None;
+            acc.catalog_response = None;
             acc.unsupported_models.clear();
         }
         acc.account_tier = Some(tier.to_owned());
         true
     }
 
-    /// Replaces the account's advertised model set with the latest `fetchAvailableModels` keys,
+    /// Updates the account's advertised model set from a `fetchAvailableModels` response,
     /// clearing any 404 marks for models the upstream now advertises again.
-    pub fn update_available_models(&mut self, email: &str, models: BTreeSet<String>) {
-        if let Some(acc) = self.find_mut(email) {
-            acc.unsupported_models.retain(|m| !models.contains(m));
+    ///
+    /// An `authoritative` response (the CLI `User-Agent` receives the full catalog)
+    /// replaces the captured set and stores `raw_catalog` as the catalog snapshot.
+    /// A non-authoritative response (some IDE `User-Agent`s only receive a subset of
+    /// their account's catalog) merges into an existing set so a narrow client list
+    /// can never shrink a previously captured full catalog — and never replaces an
+    /// existing `catalog_response` snapshot.
+    pub fn update_model_catalog(
+        &mut self,
+        email: &str,
+        models: BTreeSet<String>,
+        raw_catalog: Option<serde_json::Value>,
+        authoritative: bool,
+    ) {
+        let Some(acc) = self.find_mut(email) else {
+            return;
+        };
+        acc.unsupported_models.retain(|m| !models.contains(m));
+        if authoritative || acc.available_models.is_none() {
             acc.available_models = Some(models);
+            if raw_catalog.is_some() {
+                acc.catalog_response = raw_catalog;
+            }
+        } else {
+            if let Some(existing) = acc.available_models.as_mut() {
+                existing.extend(models);
+            }
+            if acc.catalog_response.is_none() {
+                acc.catalog_response = raw_catalog;
+            }
         }
+    }
+
+    /// Authoritatively replaces the account's advertised model set; shorthand for
+    /// `update_model_catalog` without a raw payload.
+    pub fn update_available_models(&mut self, email: &str, models: BTreeSet<String>) {
+        self.update_model_catalog(email, models, None, true);
     }
 
     /// Permanently records `model` as unservable on this account's tier after an upstream 404.
@@ -1243,8 +1372,10 @@ impl AccountStore {
         }
     }
 
-    /// Updates observed upstream quota buckets, cools down exhausted groups, and clears
-    /// group cooldowns (plus stale per-model cooldowns on reset) when all buckets for a group are > 0%.
+    /// Updates observed upstream quota buckets, sets each group's cooldown to the
+    /// authoritative furthest `reset_at` among its currently exhausted buckets, and
+    /// clears group cooldowns (plus stale per-model cooldowns on reset) once every
+    /// bucket in a group reports remaining quota again.
     pub fn update_quota_buckets(&mut self, email: &str, buckets: Vec<QuotaBucket>, now: u64) {
         let Some(acc) = self.find_mut(email) else {
             return;
@@ -1252,6 +1383,7 @@ impl AccountStore {
         for &group in QUOTA_GROUPS {
             let mut saw_group = false;
             let mut has_exhausted = false;
+            let mut max_exhausted_reset: Option<(u64, String)> = None;
             for b in buckets
                 .iter()
                 .filter(|b| bucket_quota_group(&b.bucket_id) == group)
@@ -1261,32 +1393,34 @@ impl AccountStore {
                     has_exhausted = true;
                     if let Some(reset_at) = b.reset_at_unix
                         && reset_at > now
+                        && max_exhausted_reset
+                            .as_ref()
+                            .is_none_or(|(ts, _)| reset_at > *ts)
                     {
-                        let existing_until = acc
-                            .group_cooldowns
-                            .get(group)
-                            .map(|c| c.until_unix)
-                            .unwrap_or(0);
-                        if reset_at > existing_until {
-                            acc.group_cooldowns.insert(
-                                group.to_owned(),
-                                CooldownInfo {
-                                    until_unix: reset_at,
-                                    reason: format!("{} remaining=0%", b.bucket_id),
-                                },
-                            );
-                        }
+                        max_exhausted_reset = Some((reset_at, b.bucket_id.clone()));
                     }
                 }
             }
-            if saw_group && !has_exhausted {
+            if let Some((reset_at, exhausted_bucket_id)) = max_exhausted_reset {
+                // The /usage reset timestamp is authoritative: overwrite whatever stale
+                // longer or shorter cooldown was recorded for the group before.
+                acc.group_cooldowns.insert(
+                    group.to_owned(),
+                    CooldownInfo {
+                        until_unix: reset_at,
+                        reason: format!("{exhausted_bucket_id} remaining=0%"),
+                    },
+                );
+            } else if saw_group && !has_exhausted {
                 let had_group_cooldown = acc.group_cooldowns.remove(group).is_some();
                 let had_zero_bucket = acc.quota_buckets.iter().any(|b| {
                     bucket_quota_group(&b.bucket_id) == group && b.remaining_fraction <= 0.0
                 });
                 if had_group_cooldown || had_zero_bucket {
-                    acc.model_cooldowns
-                        .retain(|m, _| model_quota_group(m) != group);
+                    acc.model_cooldowns.retain(|m, _| {
+                        effective_quota_group_for_buckets(m, &buckets) != group
+                            && model_quota_group(m) != group
+                    });
                 }
             }
             let bucket_5h_id = format!("{group}-5h");
@@ -1318,6 +1452,19 @@ impl AccountStore {
                     }
                 }
             }
+        }
+        // Tiers without a dedicated Argon bucket (Ultra/Free) draw Argon usage from the
+        // `gemini` pool, so `argon` never appears as its own group in the loop above and
+        // a stranded `argon` group cooldown (captured under a Pro plan or an older
+        // refresh) would linger forever. Drop it once the gemini buckets it actually
+        // draws from are healthy again.
+        if !buckets.is_empty()
+            && !has_dedicated_argon_bucket(&buckets)
+            && !buckets.iter().any(|b| {
+                bucket_quota_group(&b.bucket_id) == "gemini" && b.remaining_fraction <= 0.0
+            })
+        {
+            acc.group_cooldowns.remove("argon");
         }
         acc.quota_buckets = buckets;
     }
@@ -1546,6 +1693,7 @@ mod tests {
             usage: UsageTotals::default(),
             quota_buckets: Vec::new(),
             available_models: None,
+            catalog_response: None,
             unsupported_models: BTreeSet::new(),
             account_tier: None,
             five_hour_window_until: BTreeMap::new(),
@@ -2363,6 +2511,555 @@ mod tests {
         assert_eq!(
             store.accounts()[1].five_hour_window_until.get("gemini"),
             Some(&(now + 12_000))
+        );
+    }
+
+    fn model_set(ids: &[&str]) -> BTreeSet<String> {
+        ids.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn quota_bucket(id: &str, remaining: f64, reset: Option<u64>, updated: u64) -> QuotaBucket {
+        QuotaBucket {
+            bucket_id: id.to_owned(),
+            group_name: id.to_owned(),
+            remaining_fraction: remaining,
+            reset_at_unix: reset,
+            updated_at_unix: updated,
+        }
+    }
+
+    #[test]
+    fn non_authoritative_catalog_update_merges_without_shrinking() {
+        let mut store = AccountStore::new(
+            PathBuf::from("/tmp/unused.json"),
+            vec![dummy_account("a@example.com")],
+        );
+
+        // Authoritative CLI fetchAvailableModels captures the full 42-model catalog.
+        let cli_models: BTreeSet<String> = (0..42).map(|i| format!("cli-model-{i}")).collect();
+        let raw_full = serde_json::json!({"models": {"capture": "full"}});
+        store.update_model_catalog(
+            "a@example.com",
+            cli_models.clone(),
+            Some(raw_full.clone()),
+            true,
+        );
+        assert_eq!(
+            store.accounts()[0]
+                .available_models
+                .as_ref()
+                .map(BTreeSet::len),
+            Some(42)
+        );
+        assert_eq!(store.accounts()[0].catalog_response, Some(raw_full.clone()));
+
+        // A non-authoritative IDE client only receives a 19-model subset: it merges
+        // into the full catalog, never shrinks it, and never replaces the snapshot.
+        let ide_models: BTreeSet<String> = (0..19).map(|i| format!("ide-model-{i}")).collect();
+        let raw_partial = serde_json::json!({"models": {"capture": "partial"}});
+        store.update_model_catalog(
+            "a@example.com",
+            ide_models.clone(),
+            Some(raw_partial.clone()),
+            false,
+        );
+        let captured = store.accounts()[0].available_models.as_ref().unwrap();
+        assert!(cli_models.iter().all(|m| captured.contains(m)));
+        assert!(ide_models.iter().all(|m| captured.contains(m)));
+        assert_eq!(store.accounts()[0].catalog_response, Some(raw_full.clone()));
+
+        // A partial update still clears stale 404 marks for re-advertised models.
+        store.mark_model_unsupported("a@example.com", "ide-model-0");
+        store.update_model_catalog("a@example.com", model_set(&["ide-model-0"]), None, false);
+        assert!(
+            !store.accounts()[0]
+                .unsupported_models
+                .contains("ide-model-0")
+        );
+
+        // The next authoritative capture replaces the set outright, snapshot included.
+        let raw_new = serde_json::json!({"models": {"capture": "fresh"}});
+        store.update_model_catalog(
+            "a@example.com",
+            model_set(&["only-model"]),
+            Some(raw_new.clone()),
+            true,
+        );
+        assert_eq!(
+            store.accounts()[0].available_models.as_ref().unwrap(),
+            &model_set(&["only-model"])
+        );
+        assert_eq!(store.accounts()[0].catalog_response, Some(raw_new));
+
+        // A first observation is stored even when it arrives non-authoritatively.
+        let mut store = AccountStore::new(
+            PathBuf::from("/tmp/unused2.json"),
+            vec![dummy_account("b@example.com")],
+        );
+        store.update_model_catalog(
+            "b@example.com",
+            model_set(&["m-1", "m-2"]),
+            Some(raw_partial.clone()),
+            false,
+        );
+        assert_eq!(
+            store.accounts()[0].available_models.as_ref().unwrap(),
+            &model_set(&["m-1", "m-2"])
+        );
+        assert_eq!(store.accounts()[0].catalog_response, Some(raw_partial));
+    }
+
+    #[test]
+    fn upsert_preserves_tier_so_plan_change_still_invalidates() {
+        let mut store = AccountStore::new(
+            PathBuf::from("/tmp/unused.json"),
+            vec![dummy_account("a@example.com")],
+        );
+        store.update_account_tier("a@example.com", "g1-pro-tier");
+        store.update_model_catalog(
+            "a@example.com",
+            model_set(&["gemini-4-neon-high"]),
+            Some(serde_json::json!({"models": {}})),
+            true,
+        );
+        store.mark_model_unsupported("a@example.com", "gemini-4-carbon-high");
+
+        // A re-login supplies a fresh record whose account_tier is None: the slot's
+        // observed tier and its catalog must survive, or the next loadCodeAssist
+        // would look like a first observation and never invalidate the stale capture.
+        let mut relogin = dummy_account("a@example.com");
+        relogin.access_token = "fresh-token".to_owned();
+        store.upsert_account(relogin);
+        let acc = &store.accounts()[0];
+        assert_eq!(acc.account_tier.as_deref(), Some("g1-pro-tier"));
+        assert_eq!(
+            acc.available_models.as_ref().unwrap(),
+            &model_set(&["gemini-4-neon-high"])
+        );
+        assert!(acc.catalog_response.is_some());
+        assert!(acc.unsupported_models.contains("gemini-4-carbon-high"));
+
+        // Same-tier observation keeps the catalog; a plan upgrade wipes it together
+        // with the raw snapshot and the per-tier 404 marks.
+        assert!(!store.update_account_tier("a@example.com", "g1-pro-tier"));
+        assert!(store.update_account_tier("a@example.com", "g1-ultra-tier"));
+        let acc = &store.accounts()[0];
+        assert_eq!(acc.account_tier.as_deref(), Some("g1-ultra-tier"));
+        assert!(acc.available_models.is_none());
+        assert!(acc.catalog_response.is_none());
+        assert!(acc.unsupported_models.is_empty());
+    }
+
+    #[test]
+    fn upsert_drops_catalog_of_unknown_tier_provenance() {
+        let mut store = AccountStore::new(
+            PathBuf::from("/tmp/unused.json"),
+            vec![dummy_account("a@example.com")],
+        );
+        // Legacy state: a catalog captured before tier tracking existed.
+        store.update_model_catalog(
+            "a@example.com",
+            model_set(&["stale-model"]),
+            Some(serde_json::json!({"models": {}})),
+            true,
+        );
+        store.mark_model_unsupported("a@example.com", "stale-404");
+
+        store.upsert_account(dummy_account("a@example.com"));
+        let acc = &store.accounts()[0];
+        assert!(acc.account_tier.is_none());
+        assert!(acc.available_models.is_none());
+        assert!(acc.catalog_response.is_none());
+        assert!(acc.unsupported_models.is_empty());
+
+        // An upserted record carrying a DIFFERENT tier must not inherit the old
+        // tier's catalog either; the same tier keeps it.
+        let mut store = AccountStore::new(
+            PathBuf::from("/tmp/unused2.json"),
+            vec![dummy_account("b@example.com")],
+        );
+        store.update_account_tier("b@example.com", "g1-pro-tier");
+        store.update_available_models("b@example.com", model_set(&["pro-only"]));
+        let mut upgraded = dummy_account("b@example.com");
+        upgraded.account_tier = Some("g1-ultra-tier".to_owned());
+        store.upsert_account(upgraded);
+        let acc = &store.accounts()[0];
+        assert_eq!(acc.account_tier.as_deref(), Some("g1-ultra-tier"));
+        assert!(acc.available_models.is_none());
+        assert!(acc.unsupported_models.is_empty());
+
+        store.update_available_models("b@example.com", model_set(&["ultra-model"]));
+        let mut same_tier = dummy_account("b@example.com");
+        same_tier.account_tier = Some("g1-ultra-tier".to_owned());
+        store.upsert_account(same_tier);
+        assert_eq!(
+            store.accounts()[0].available_models.as_ref().unwrap(),
+            &model_set(&["ultra-model"])
+        );
+    }
+
+    #[test]
+    fn ultra_argon_models_inherit_gemini_cooldown_and_resets() {
+        let now = 10_000u64;
+        let mut store = AccountStore::new(
+            PathBuf::from("/tmp/unused.json"),
+            vec![
+                dummy_account("ultra@example.com"),
+                dummy_account("pro@example.com"),
+            ],
+        );
+        let ultra_low = vec![
+            quota_bucket("gemini-weekly", 0.4, Some(now + 400_000), now),
+            quota_bucket("gemini-5h", 0.0, Some(now + 1_800), now),
+        ];
+        store.update_quota_buckets("ultra@example.com", ultra_low.clone(), now);
+        store.update_quota_buckets(
+            "pro@example.com",
+            vec![
+                quota_bucket("gemini-weekly", 0.4, Some(now + 400_000), now),
+                quota_bucket("gemini-argon-wtu-weekly", 0.0, Some(now + 300_000), now),
+            ],
+            now,
+        );
+
+        let ultra = &store.accounts()[0];
+        let pro = &store.accounts()[1];
+        assert!(!has_dedicated_argon_bucket(&ultra.quota_buckets));
+        assert!(has_dedicated_argon_bucket(&pro.quota_buckets));
+        assert_eq!(
+            effective_quota_group_for_buckets("gemini-4-argon-high", &ultra.quota_buckets),
+            "gemini"
+        );
+        assert_eq!(
+            effective_quota_group_for_buckets("gemini-4-argon-high", &pro.quota_buckets),
+            "argon"
+        );
+        // Pre-observation (empty buckets) keeps the raw group mapping.
+        assert_eq!(
+            effective_quota_group_for_buckets("gemini-4-argon-high", &[]),
+            "argon"
+        );
+
+        // The exhausted gemini-5h cools Argon models on Ultra through the shared pool.
+        assert_eq!(
+            ultra.cooldown_until_for("gemini-4-argon-high", now),
+            Some(now + 1_800)
+        );
+        // On Pro, Argon draws only from its dedicated weekly pool.
+        assert_eq!(
+            pro.cooldown_until_for("gemini-4-argon-high", now),
+            Some(now + 300_000)
+        );
+        assert_eq!(pro.cooldown_until_for("gemini-4-neon-high", now), None);
+
+        // Cached reset lookup follows the same fallback on record and snapshot.
+        assert_eq!(
+            ultra.cached_reset_for_model(Some("gemini-4-argon-high"), now),
+            Some(now + 1_800)
+        );
+        assert_eq!(ultra.cached_group_reset_at("argon", now), Some(now + 1_800));
+        assert_eq!(
+            pro.cached_reset_for_model(Some("gemini-4-argon-high"), now),
+            Some(now + 300_000)
+        );
+        let snap = store.snapshot_for_target("ultra@example.com").unwrap();
+        assert_eq!(
+            snap.cached_reset_for_model(Some("gemini-4-argon-high"), now),
+            Some(now + 1_800)
+        );
+
+        // A stranded `argon` group cooldown survives while the pool Argon really
+        // draws from is still exhausted, then drops on a healthy gemini refresh.
+        store.mark_group_cooldown(
+            "ultra@example.com",
+            "argon",
+            Duration::from_secs(86_400),
+            "stale".to_owned(),
+            now,
+        );
+        store.update_quota_buckets("ultra@example.com", ultra_low, now + 10);
+        assert!(store.accounts()[0].group_cooldowns.contains_key("argon"));
+
+        // Per-model argon marks clear alongside the gemini pool they draw from;
+        // unrelated group cooldowns are untouched.
+        store.mark_model_cooldown(
+            "ultra@example.com",
+            "gemini-4-argon-high",
+            Duration::from_secs(3_600),
+            "429".to_owned(),
+            now + 10,
+        );
+        store.mark_model_cooldown(
+            "ultra@example.com",
+            "claude-sonnet-5-5-low",
+            Duration::from_secs(3_600),
+            "429".to_owned(),
+            now + 10,
+        );
+        store.update_quota_buckets(
+            "ultra@example.com",
+            vec![
+                quota_bucket("gemini-weekly", 0.9, Some(now + 400_000), now + 20),
+                quota_bucket(
+                    "gemini-5h",
+                    1.0,
+                    Some(now + FIVE_HOUR_WINDOW_SECS),
+                    now + 20,
+                ),
+            ],
+            now + 20,
+        );
+        let ultra = &store.accounts()[0];
+        assert!(!ultra.group_cooldowns.contains_key("argon"));
+        assert!(!ultra.group_cooldowns.contains_key("gemini"));
+        assert!(!ultra.model_cooldowns.contains_key("gemini-4-argon-high"));
+        assert!(ultra.model_cooldowns.contains_key("claude-sonnet-5-5-low"));
+        assert!(
+            ultra
+                .cooldown_until_for("gemini-4-argon-high", now + 20)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn quota_refresh_overwrites_stale_group_cooldown_with_bucket_reset() {
+        let now = 10_000u64;
+        let mut store = AccountStore::new(
+            PathBuf::from("/tmp/unused.json"),
+            vec![dummy_account("a@example.com")],
+        );
+        // A stale six-day cooldown from an earlier weekly exhaustion is replaced by
+        // the authoritative reset of the still-exhausted 5h bucket — never ratcheted
+        // only upward.
+        store.mark_group_cooldown(
+            "a@example.com",
+            "gemini",
+            Duration::from_secs(6 * 86_400),
+            "gemini-weekly remaining=0%".to_owned(),
+            now.saturating_sub(100),
+        );
+        store.update_quota_buckets(
+            "a@example.com",
+            vec![
+                quota_bucket("gemini-weekly", 0.85, Some(now + 500_000), now),
+                quota_bucket("gemini-5h", 0.0, Some(now + 1_800), now),
+            ],
+            now,
+        );
+        let cooldown = store.accounts()[0].group_cooldowns.get("gemini").unwrap();
+        assert_eq!(cooldown.until_unix, now + 1_800);
+        assert_eq!(cooldown.reason, "gemini-5h remaining=0%");
+
+        // The furthest reset wins when several buckets in the group are exhausted.
+        store.update_quota_buckets(
+            "a@example.com",
+            vec![
+                quota_bucket("gemini-weekly", 0.0, Some(now + 500_000), now),
+                quota_bucket("gemini-5h", 0.0, Some(now + 1_800), now),
+            ],
+            now,
+        );
+        assert_eq!(
+            store.accounts()[0]
+                .group_cooldowns
+                .get("gemini")
+                .unwrap()
+                .until_unix,
+            now + 500_000
+        );
+    }
+
+    #[test]
+    fn selection_failure_classification_ignores_banned_accounts() {
+        let empty = HashSet::new();
+        let now = 10_000u64;
+
+        // 1 permanently banned + 6 healthy accounts all quota-cooled -> 429, not 503.
+        let mut store = AccountStore::new(
+            PathBuf::from("/tmp/unused.json"),
+            std::iter::once(dummy_account("banned@example.com"))
+                .chain((0..6).map(|i| dummy_account(&format!("q{i}@example.com"))))
+                .collect(),
+        );
+        store
+            .disable_account(
+                "banned@example.com",
+                DisableKind::Banned,
+                Duration::ZERO,
+                "ToS".to_owned(),
+                now,
+            )
+            .unwrap();
+        for i in 0..6 {
+            store.mark_global_cooldown(
+                &format!("q{i}@example.com"),
+                Duration::from_secs(600),
+                "429".to_owned(),
+                now,
+            );
+        }
+        let fail = store
+            .select_fill_first(Some("gemini-4-carbon-high"), &empty, now)
+            .unwrap_err();
+        assert!(fail.all_quota_only);
+        assert!(!fail.all_unsupported);
+
+        // A capable account awaiting its recovery probe means the pool is degraded
+        // (503), not merely exhausted.
+        let mut store = AccountStore::new(
+            PathBuf::from("/tmp/unused2.json"),
+            std::iter::once(dummy_account("pending@example.com"))
+                .chain((0..5).map(|i| dummy_account(&format!("q{i}@example.com"))))
+                .collect(),
+        );
+        store
+            .disable_account(
+                "pending@example.com",
+                DisableKind::ContextLoss,
+                Duration::from_secs(1),
+                "prompt dropped".to_owned(),
+                now,
+            )
+            .unwrap();
+        for i in 0..5 {
+            store.mark_global_cooldown(
+                &format!("q{i}@example.com"),
+                Duration::from_secs(600),
+                "429".to_owned(),
+                now,
+            );
+        }
+        let fail = store
+            .select_fill_first(Some("gemini-4-carbon-high"), &empty, now + 2)
+            .unwrap_err();
+        assert!(!fail.all_quota_only);
+        assert!(!fail.all_unsupported);
+
+        // Tiered capability: only the (cooled) Ultra account can serve `carbon`,
+        // and the banned account's stale catalog does not count -> 429.
+        let mut store = AccountStore::new(
+            PathBuf::from("/tmp/unused3.json"),
+            (0..5)
+                .map(|i| dummy_account(&format!("pro{i}@example.com")))
+                .chain(std::iter::once(dummy_account("ultra@example.com")))
+                .chain(std::iter::once(dummy_account("banned@example.com")))
+                .collect(),
+        );
+        for i in 0..5 {
+            store.update_available_models(
+                &format!("pro{i}@example.com"),
+                model_set(&["gemini-3.8-flash-low"]),
+            );
+        }
+        store.update_available_models("ultra@example.com", model_set(&["gemini-4-carbon-high"]));
+        store.mark_global_cooldown(
+            "ultra@example.com",
+            Duration::from_secs(600),
+            "429".to_owned(),
+            now,
+        );
+        store.update_available_models("banned@example.com", model_set(&["gemini-4-carbon-high"]));
+        store
+            .disable_account(
+                "banned@example.com",
+                DisableKind::Banned,
+                Duration::ZERO,
+                "ToS".to_owned(),
+                now,
+            )
+            .unwrap();
+        let fail = store
+            .select_fill_first(Some("gemini-4-carbon-high"), &empty, now)
+            .unwrap_err();
+        assert!(fail.all_quota_only);
+        assert!(!fail.all_unsupported);
+
+        // When only the permanently banned account ever advertised the model, the
+        // remaining pool genuinely cannot serve it -> 404.
+        let mut store = AccountStore::new(
+            PathBuf::from("/tmp/unused4.json"),
+            vec![
+                dummy_account("banned@example.com"),
+                dummy_account("normal@example.com"),
+            ],
+        );
+        store.update_available_models("banned@example.com", model_set(&["gemini-4-carbon-high"]));
+        store
+            .disable_account(
+                "banned@example.com",
+                DisableKind::Banned,
+                Duration::ZERO,
+                "ToS".to_owned(),
+                now,
+            )
+            .unwrap();
+        store.update_available_models("normal@example.com", model_set(&["gemini-3.8-flash-low"]));
+        let fail = store
+            .select_fill_first(Some("gemini-4-carbon-high"), &empty, now)
+            .unwrap_err();
+        assert!(fail.all_unsupported);
+        assert!(!fail.all_quota_only);
+
+        // Every account banned: nothing remains to judge -> 503, not 404 or 429.
+        let mut store = AccountStore::new(
+            PathBuf::from("/tmp/unused5.json"),
+            vec![
+                dummy_account("b1@example.com"),
+                dummy_account("b2@example.com"),
+            ],
+        );
+        for email in ["b1@example.com", "b2@example.com"] {
+            store
+                .disable_account(
+                    email,
+                    DisableKind::Banned,
+                    Duration::ZERO,
+                    "ToS".to_owned(),
+                    now,
+                )
+                .unwrap();
+        }
+        let fail = store
+            .select_fill_first(Some("gemini-4-carbon-high"), &empty, now)
+            .unwrap_err();
+        assert!(!fail.all_unsupported);
+        assert!(!fail.all_quota_only);
+    }
+
+    #[test]
+    fn five_hour_state_ineligible_when_tier_has_no_5h_bucket() {
+        let now = 100_000u64;
+        let mut store = AccountStore::new(
+            PathBuf::from("/tmp/unused.json"),
+            vec![
+                dummy_account("free@example.com"),
+                dummy_account("unprobed@example.com"),
+            ],
+        );
+        // Free tier: /usage reported weekly-only buckets — no rolling 5h window exists
+        // to warm up, so the account is Ineligible rather than awaiting a refresh.
+        store.update_quota_buckets(
+            "free@example.com",
+            vec![
+                quota_bucket("gemini-weekly", 0.7, Some(now + 500_000), now),
+                quota_bucket("3p-weekly", 0.5, Some(now + 500_000), now),
+            ],
+            now,
+        );
+        assert_eq!(
+            store.accounts()[0].five_hour_window_state("gemini", DEFAULT_GEMINI_WARMUP_MODEL, now),
+            FiveHourWindowState::Ineligible
+        );
+        assert_eq!(
+            store.accounts()[0].five_hour_window_state("3p", DEFAULT_3P_WARMUP_MODEL, now),
+            FiveHourWindowState::Ineligible
+        );
+        // Never probed: still asks for a quota precheck before deciding.
+        assert_eq!(
+            store.accounts()[1].five_hour_window_state("gemini", DEFAULT_GEMINI_WARMUP_MODEL, now),
+            FiveHourWindowState::NeedsRefresh {
+                needs_quota_precheck: true
+            }
         );
     }
 }
