@@ -36,13 +36,34 @@ const HOP_BY_HOP_RESP: &[&str] = &[
     "content-length",
 ];
 
+/// Collects extra hop-by-hop header names declared by `Connection` tokens (RFC 9110 §7.6.1).
+fn connection_declared_hop_headers(src: &HeaderMap) -> Vec<String> {
+    let mut out = Vec::new();
+    for val in src.get_all(header::CONNECTION) {
+        let Ok(s) = val.to_str() else {
+            continue;
+        };
+        for token in s.split(',') {
+            let token = token.trim();
+            if !token.is_empty() {
+                out.push(token.to_ascii_lowercase());
+            }
+        }
+    }
+    out
+}
+
 /// Copies incoming headers verbatim except hop-by-hop headers, replacing `Authorization`.
 pub fn filter_request_headers(src: &HeaderMap, access_token: &str) -> HeaderMap {
+    let dynamic_hop = connection_declared_hop_headers(src);
     let mut out = HeaderMap::with_capacity(src.len() + 1);
     for (name, val) in src {
         if HOP_BY_HOP_REQ
             .iter()
             .any(|skip| name.as_str().eq_ignore_ascii_case(skip))
+            || dynamic_hop
+                .iter()
+                .any(|skip| name.as_str().eq_ignore_ascii_case(skip))
         {
             continue;
         }
@@ -56,11 +77,15 @@ pub fn filter_request_headers(src: &HeaderMap, access_token: &str) -> HeaderMap 
 
 /// Copies upstream response headers except hop-by-hop and transport-decoding headers.
 pub fn filter_response_headers(src: &HeaderMap) -> HeaderMap {
+    let dynamic_hop = connection_declared_hop_headers(src);
     let mut out = HeaderMap::with_capacity(src.len());
     for (name, val) in src {
         if HOP_BY_HOP_RESP
             .iter()
             .any(|skip| name.as_str().eq_ignore_ascii_case(skip))
+            || dynamic_hop
+                .iter()
+                .any(|skip| name.as_str().eq_ignore_ascii_case(skip))
         {
             continue;
         }
@@ -168,21 +193,33 @@ pub fn extract_project_from_load_code_assist(body: &[u8]) -> Option<String> {
     Some(DEFAULT_PROJECT_ID.to_owned())
 }
 
-/// Extracts the tier id (`currentTier.id`, falling back to `currentTier.name`) from a
-/// `loadCodeAssist` JSON response — used to detect plan changes that invalidate the
-/// captured `available_models` catalog.
+/// Extracts the effective tier from a `loadCodeAssist` JSON response — used to detect
+/// plan changes that invalidate the captured `available_models` catalog.
+///
+/// Upstream reports `currentTier: {"id": "free-tier"}` for every consumer account while
+/// carrying the real subscription in `paidTier` (`g1-pro-tier`, `g1-ultra-tier`), so the
+/// two are combined deterministically as `"{current}+{paid}"` (e.g. `"free-tier+g1-pro-tier"`).
+/// Each tier resolves `id` first, falling back to `name`, trimmed and non-empty.
 pub fn extract_current_tier_from_load_code_assist(body: &[u8]) -> Option<String> {
     let val: serde_json::Value = serde_json::from_slice(body).ok()?;
-    let tier = val.get("currentTier")?;
-    for key in ["id", "name"] {
-        if let Some(s) = tier.get(key).and_then(|v| v.as_str()) {
-            let trimmed = s.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
+    let tier_label = |key: &str| -> Option<String> {
+        let tier = val.get(key)?;
+        for field in ["id", "name"] {
+            if let Some(s) = tier.get(field).and_then(|v| v.as_str()) {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
             }
         }
+        None
+    };
+    match (tier_label("currentTier"), tier_label("paidTier")) {
+        (Some(current), Some(paid)) => Some(format!("{current}+{paid}")),
+        (Some(current), None) => Some(current),
+        (None, Some(paid)) => Some(format!("+{paid}")),
+        (None, None) => None,
     }
-    None
 }
 
 /// Extracts an Antigravity eligibility / browser-verification notice from a `loadCodeAssist` JSON response.
@@ -244,6 +281,78 @@ mod tests {
             std::str::from_utf8(&prepared).unwrap(),
             r#"{"model":"gemini-4","project":"proj-b","request":{"z":1.00,"a":2}}"#
         );
+    }
+
+    #[test]
+    fn extract_tier_combines_current_and_paid_tiers() {
+        // Free accounts report only currentTier.
+        assert_eq!(
+            extract_current_tier_from_load_code_assist(br#"{"currentTier":{"id":"free-tier"}}"#),
+            Some("free-tier".to_owned())
+        );
+        // Pro / Ultra report currentTier=free-tier plus the real subscription in paidTier.
+        assert_eq!(
+            extract_current_tier_from_load_code_assist(
+                br#"{"currentTier":{"id":"free-tier"},"paidTier":{"id":"g1-pro-tier","name":"Google AI Pro"}}"#
+            ),
+            Some("free-tier+g1-pro-tier".to_owned())
+        );
+        assert_eq!(
+            extract_current_tier_from_load_code_assist(
+                br#"{"currentTier":{"id":"free-tier"},"paidTier":{"id":"g1-ultra-tier","name":"Google AI Ultra"}}"#
+            ),
+            Some("free-tier+g1-ultra-tier".to_owned())
+        );
+        // Falls back to `name` when `id` is missing, and tolerates paidTier alone.
+        assert_eq!(
+            extract_current_tier_from_load_code_assist(
+                br#"{"currentTier":{"name":"standard-tier"}}"#
+            ),
+            Some("standard-tier".to_owned())
+        );
+        assert_eq!(
+            extract_current_tier_from_load_code_assist(br#"{"paidTier":{"id":"g1-pro-tier"}}"#),
+            Some("+g1-pro-tier".to_owned())
+        );
+        assert_eq!(
+            extract_current_tier_from_load_code_assist(br#"{"cloudaicompanionProject":"p"}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn connection_tokens_strip_dynamic_hop_by_hop_headers() {
+        let mut req = HeaderMap::new();
+        req.insert(
+            header::CONNECTION,
+            HeaderValue::from_static("keep-alive, x-custom-hop"),
+        );
+        req.append(header::CONNECTION, HeaderValue::from_static("X-Second-Hop"));
+        req.insert("x-custom-hop", HeaderValue::from_static("a"));
+        req.insert("x-second-hop", HeaderValue::from_static("b"));
+        req.insert("x-normal", HeaderValue::from_static("keep"));
+        req.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer stale"),
+        );
+        let out = filter_request_headers(&req, "fresh-token");
+        assert!(!out.contains_key("x-custom-hop"));
+        assert!(!out.contains_key("x-second-hop"));
+        assert!(!out.contains_key(header::CONNECTION));
+        assert_eq!(out.get("x-normal").unwrap(), "keep");
+        // The freshly inserted Authorization is never stripped.
+        assert_eq!(
+            out.get(header::AUTHORIZATION).unwrap(),
+            "Bearer fresh-token"
+        );
+
+        let mut resp = HeaderMap::new();
+        resp.insert(header::CONNECTION, HeaderValue::from_static("X-Hop-Resp"));
+        resp.insert("x-hop-resp", HeaderValue::from_static("gone"));
+        resp.insert("x-keep", HeaderValue::from_static("ok"));
+        let out = filter_response_headers(&resp);
+        assert!(!out.contains_key("x-hop-resp"));
+        assert_eq!(out.get("x-keep").unwrap(), "ok");
     }
 
     #[test]
