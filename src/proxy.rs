@@ -1001,7 +1001,12 @@ async fn execute_passthrough_loop(
             } else {
                 ctx.inspection.model.clone()
             };
-            let selected = if ctx.inspection.is_usage_or_model_query {
+            let selected = if ctx.inspection.is_available_models && routing_model.is_none() {
+                match store.select_for_model_catalog(&ctx.excluded, now) {
+                    Some(snap) => Ok(snap),
+                    None => store.select_for_usage_or_metadata(None, &ctx.excluded, now),
+                }
+            } else if ctx.inspection.is_usage_or_model_query {
                 store.select_for_usage_or_metadata(routing_model.as_deref(), &ctx.excluded, now)
             } else {
                 store.select_fill_first(routing_model.as_deref(), &ctx.excluded, now)

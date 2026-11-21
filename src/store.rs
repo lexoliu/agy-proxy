@@ -1010,6 +1010,35 @@ impl AccountStore {
         Ok(())
     }
 
+    /// Picks the eligible account with the widest captured model catalog for
+    /// `fetchAvailableModels`-style requests, so the client's model list reflects the
+    /// pool's full capability rather than whichever account happens to be fill-first
+    /// (e.g. an Ultra account behind five Pro accounts still answers the catalog).
+    /// Ties and unknown catalogs prefer the lowest index; returns `None` when no
+    /// account is currently usable at all.
+    pub fn select_for_model_catalog(
+        &mut self,
+        excluded: &HashSet<String>,
+        now: u64,
+    ) -> Option<AccountSnapshot> {
+        for acc in &mut self.accounts {
+            acc.prune_expired(now);
+        }
+        let mut best: Option<usize> = None;
+        let mut best_size = 0usize;
+        for (idx, acc) in self.accounts.iter().enumerate() {
+            if excluded.contains(&acc.email) || !acc.is_eligible_at(None, now) {
+                continue;
+            }
+            let size = acc.available_models.as_ref().map_or(0, |m| m.len());
+            if best.is_none() || size > best_size {
+                best = Some(idx);
+                best_size = size;
+            }
+        }
+        best.map(|idx| AccountSnapshot::from_record(idx, &self.accounts[idx]))
+    }
+
     /// Picks the lowest-index account eligible for `model` that is not in `excluded`.
     pub fn select_fill_first(
         &mut self,
@@ -1740,6 +1769,51 @@ mod tests {
             .select_fill_first(Some("gemini-4-carbon-high"), &empty, 1_300)
             .unwrap_err();
         assert!(!fail2.all_unsupported);
+    }
+
+    #[test]
+    fn model_catalog_queries_go_to_widest_captured_catalog() {
+        let empty = HashSet::new();
+        let mut store = AccountStore::new(
+            PathBuf::from("/tmp/unused4.json"),
+            vec![
+                dummy_account("pro@example.com"),
+                dummy_account("ultra@example.com"),
+                dummy_account("unknown@example.com"),
+            ],
+        );
+        // No catalogs yet: lowest eligible index wins (fill-first semantics).
+        assert_eq!(
+            store.select_for_model_catalog(&empty, 1_000).unwrap().email,
+            "pro@example.com"
+        );
+        store.update_available_models(
+            "pro@example.com",
+            ["m-a"].iter().map(|s| s.to_string()).collect(),
+        );
+        store.update_available_models(
+            "ultra@example.com",
+            ["m-a", "m-b", "m-c"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        );
+        assert_eq!(
+            store.select_for_model_catalog(&empty, 1_000).unwrap().email,
+            "ultra@example.com"
+        );
+        // Excluded/cooled-down widest accounts fall back to the next widest.
+        store.mark_global_cooldown(
+            "ultra@example.com",
+            Duration::from_secs(600),
+            "t".to_owned(),
+            1_000,
+        );
+        assert_eq!(
+            store.select_for_model_catalog(&empty, 1_000).unwrap().email,
+            "pro@example.com"
+        );
+        assert!(store.select_for_model_catalog(&empty, 1_000).is_some());
     }
 
     #[test]
