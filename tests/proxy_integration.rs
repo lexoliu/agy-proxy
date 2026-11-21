@@ -1146,12 +1146,13 @@ print(json.dumps({"result": text}))
                 })
                 .unwrap_or_default();
             if n == 0 {
-                // First recovery attempt fails world-knowledge (`reactive_crate: "unknown"`), even with valid tail_marker.
+                // First recovery attempt corrupts the tail sentinel (deterministic
+                // context-retention invariant) despite otherwise healthy output.
                 let ans = json!({
                     "known": true,
                     "reactive_crate": "unknown",
                     "author_github": "unknown",
-                    "tail_marker": tail_nonce,
+                    "tail_marker": "corrupted-sentinel",
                     "summary": "uncertain"
                 })
                 .to_string();
@@ -1162,7 +1163,7 @@ print(json.dumps({"result": text}))
                     }
                 })])
             } else {
-                // Second recovery attempt passes deep token count (>=135k), tail_marker, and WaterUI facts (`nami`, `lexoliu`).
+                // Second recovery attempt passes deep token count (>=135k) and echoes the tail_marker.
                 let ans = json!({
                     "known": true,
                     "reactive_crate": "nami",
@@ -1218,7 +1219,7 @@ print(json.dumps({"result": text}))
         ControlHandles::default(),
     );
 
-    // 1. Recovery verifier runs on expired anomaly (never on banned): fails world knowledge (`known=false`) -> stays excluded.
+    // 1. Recovery verifier runs on expired anomaly (never on banned): corrupts tail_marker -> stays excluded.
     run_recovery_verifier_once(&state).await;
     {
         let mut s = store.write().await;
