@@ -102,7 +102,12 @@ pub enum Command {
         shutdown_grace_secs: u64,
 
         /// Delegate process relaunch on restart to an external supervisor (`launchd`/`systemd`); auto-detected when omitted.
-        #[arg(long, env = "AGY_PROXY_SUPERVISED")]
+        #[arg(
+            long,
+            env = "AGY_PROXY_SUPERVISED",
+            num_args = 0..=1,
+            default_missing_value = "true"
+        )]
         supervised: Option<bool>,
 
         /// Override persisted 5-hour auto-refresh toggle (`true`/`false`); when omitted, uses state file.

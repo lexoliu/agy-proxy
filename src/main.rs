@@ -1445,6 +1445,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn supervised_flag_accepts_optional_value() {
+        let parse = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Command::Serve { supervised, .. } => supervised,
+            _ => panic!("expected serve command"),
+        };
+        assert_eq!(parse(&["agy-proxy", "serve", "--supervised"]), Some(true));
+        assert_eq!(
+            parse(&["agy-proxy", "serve", "--supervised=true"]),
+            Some(true)
+        );
+        assert_eq!(
+            parse(&["agy-proxy", "serve", "--supervised=false"]),
+            Some(false)
+        );
+        assert_eq!(parse(&["agy-proxy", "serve"]), None);
+    }
+
+    #[test]
     fn detects_launchd_supervision_via_xpc_service_name() {
         assert!(detect_process_supervisor_from_env(
             None,
