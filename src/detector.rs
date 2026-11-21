@@ -94,7 +94,9 @@ pub fn inspect_request(
         || path_and_query.contains("generateContent")
         || path_and_query.contains("generateChat");
 
-    let model_from_path = extract_model_from_path(path_and_query);
+    let model_from_path = extract_model_from_path(path_and_query)
+        .map(|m| normalize_model_id(&m).to_owned())
+        .filter(|m| !m.is_empty());
     if !raw_body.trim_ascii_start().starts_with(b"{") {
         return RequestInspection {
             model: model_from_path,
@@ -125,6 +127,8 @@ pub fn inspect_request(
         .get("model")
         .or_else(|| val.get("request").and_then(|r| r.get("model")))
         .and_then(|v| v.as_str())
+        .map(normalize_model_id)
+        .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .or(model_from_path);
 
@@ -149,26 +153,40 @@ pub fn inspect_request(
 /// Extracts the advertised model id set from a `fetchAvailableModels` response body.
 /// Accepts both the observed `{"models": {"<id>": {...}}}` map and array forms under
 /// `models`/`availableModels` with `modelId`/`model`/`id`/`name` entry fields.
+/// Disabled placeholder entries are filtered out; a non-empty catalog containing only
+/// disabled entries yields `Some` of an empty set (the account advertises zero active
+/// models), while a missing or empty container yields `None` (catalog not observed).
 pub fn extract_available_models(body: &[u8]) -> Option<std::collections::BTreeSet<String>> {
-    let val: Value = serde_json::from_slice(body).ok()?;
+    let entries = extract_available_model_entries(body)?;
     let mut out = std::collections::BTreeSet::new();
+    for (id, entry) in &entries {
+        if !id.is_empty() && !is_disabled_model_entry(id, entry) {
+            out.insert(id.clone());
+        }
+    }
+    Some(out)
+}
+
+/// Extracts every `(normalized_id, raw_entry)` pair from a `fetchAvailableModels`
+/// response, including disabled placeholders, for downstream catalog synthesis.
+/// Returns `None` when no `models`/`availableModels` container carries any entry.
+pub fn extract_available_model_entries(body: &[u8]) -> Option<Vec<(String, Value)>> {
+    let val: Value = serde_json::from_slice(body).ok()?;
+    let mut out = Vec::new();
     for key in ["models", "availableModels"] {
-        let Some(section) = val.get(key) else {
-            continue;
-        };
-        match section {
-            Value::Object(map) => {
-                for id in map.keys() {
-                    out.insert(normalize_model_id(id).to_owned());
+        match val.get(key) {
+            Some(Value::Object(map)) => {
+                for (id, entry) in map {
+                    out.push((normalize_model_id(id).to_owned(), entry.clone()));
                 }
             }
-            Value::Array(items) => {
+            Some(Value::Array(items)) => {
                 for item in items {
                     let id = ["modelId", "model", "id", "name"]
                         .iter()
                         .find_map(|k| item.get(k).and_then(|v| v.as_str()));
                     if let Some(id) = id {
-                        out.insert(normalize_model_id(id).to_owned());
+                        out.push((normalize_model_id(id).to_owned(), item.clone()));
                     }
                 }
             }
@@ -178,8 +196,18 @@ pub fn extract_available_models(body: &[u8]) -> Option<std::collections::BTreeSe
     (!out.is_empty()).then_some(out)
 }
 
-fn normalize_model_id(id: &str) -> &str {
-    id.strip_prefix("models/").unwrap_or(id)
+/// Returns true when a catalog entry is a disabled placeholder (`"disabled": true`
+/// or a normalized id ending in `-disabled`).
+pub fn is_disabled_model_entry(normalized_id: &str, entry: &Value) -> bool {
+    normalized_id.ends_with("-disabled")
+        || entry.get("disabled").and_then(Value::as_bool) == Some(true)
+}
+
+/// Normalizes a model id: trims surrounding whitespace and strips a leading `models/` prefix.
+pub fn normalize_model_id(id: &str) -> &str {
+    id.trim()
+        .strip_prefix("models/")
+        .unwrap_or_else(|| id.trim())
 }
 
 fn extract_model_from_path(path_and_query: &str) -> Option<String> {
@@ -199,10 +227,16 @@ fn tokenizer_family(model: Option<&str>) -> &'static str {
         return "gemini";
     };
     let lower = m.to_ascii_lowercase();
-    if lower.contains("flash") {
+    if lower.contains("claude")
+        || lower.contains("opus")
+        || lower.contains("sonnet")
+        || lower.contains("haiku")
+    {
+        "claude"
+    } else if lower.contains("gpt") {
+        "gpt"
+    } else if lower.contains("flash") {
         "flash"
-    } else if model_quota_group(m) == "3p" {
-        "3p"
     } else {
         "gemini"
     }
@@ -216,12 +250,35 @@ fn fnv1a64_update(mut hash: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
-fn compute_session_key(model: Option<&str>, contents: &[Value]) -> Option<u64> {
+/// Session key = tokenizer family + system instruction + tool count + first turn.
+/// `contents[0]` stays constant across mid-session compaction, keeping the key stable
+/// for one conversation while distinguishing workspaces/agents that share a trivial
+/// opening turn but differ in system instructions, toolsets, or model family.
+fn compute_session_key(root: &Value, model: Option<&str>, contents: &[Value]) -> Option<u64> {
     let first = contents.first()?;
-    let encoded = serde_json::to_vec(first).ok()?;
     let mut h = 0xcbf29ce484222325u64;
     h = fnv1a64_update(h, tokenizer_family(model).as_bytes());
     h = fnv1a64_update(h, &[0xff]);
+    if let Some(system_instruction) = root
+        .get("request")
+        .and_then(|r| r.get("systemInstruction"))
+        .or_else(|| root.get("systemInstruction"))
+        && let Ok(encoded) = serde_json::to_vec(system_instruction)
+    {
+        h = fnv1a64_update(h, &encoded);
+    }
+    h = fnv1a64_update(h, &[0xfe]);
+    if let Some(tool_count) = root
+        .get("request")
+        .and_then(|r| r.get("tools"))
+        .or_else(|| root.get("tools"))
+        .and_then(Value::as_array)
+        .map(Vec::len)
+    {
+        h = fnv1a64_update(h, &tool_count.to_le_bytes());
+    }
+    h = fnv1a64_update(h, &[0xfd]);
+    let encoded = serde_json::to_vec(first).ok()?;
     h = fnv1a64_update(h, &encoded);
     Some(h)
 }
@@ -255,7 +312,7 @@ fn build_context_profile(
         inline_media_count: media_count,
         expected_min_prompt_tokens: expected_floor,
         guard_active,
-        session_key: compute_session_key(model, contents),
+        session_key: compute_session_key(root, model, contents),
         regression_baseline_tokens: None,
     })
 }
@@ -381,20 +438,26 @@ pub fn evaluate_chunk_json(
     profile: Option<&ContextProfile>,
     default_quota_cooldown: Duration,
 ) -> StreamVerdict {
-    if let Some(err) = chunk.get("error")
-        && is_quota_or_capacity_error(StatusCode::OK, err)
-    {
-        let cooldown =
-            extract_retry_delay_from_json(err, now_unix()).unwrap_or(default_quota_cooldown);
-        let msg = err
-            .get("message")
-            .and_then(|v| v.as_str())
-            .unwrap_or("RESOURCE_EXHAUSTED")
-            .to_owned();
-        return StreamVerdict::InBandQuotaError {
-            cooldown,
-            reason: msg,
-        };
+    if let Some(err) = chunk.get("error") {
+        if is_quota_or_capacity_error(StatusCode::OK, err) {
+            let cooldown =
+                extract_retry_delay_from_json(err, now_unix()).unwrap_or(default_quota_cooldown);
+            let msg = err
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("RESOURCE_EXHAUSTED")
+                .to_owned();
+            return StreamVerdict::InBandQuotaError {
+                cooldown,
+                reason: msg,
+            };
+        }
+        if !err.is_null() {
+            // A non-quota upstream error frame (4xx/5xx, INVALID_ARGUMENT, INTERNAL,
+            // CORTEX_STEP_TYPE_UNSPECIFIED, ...) is relayed to the caller as-is; it
+            // is not evidence that the account dropped conversation history.
+            return StreamVerdict::Healthy;
+        }
     }
 
     let Some(prof) = profile else {
@@ -427,6 +490,13 @@ pub fn evaluate_chunk_json(
         return StreamVerdict::Healthy;
     }
 
+    // Safety/policy-blocked responses (promptFeedback.blockReason or a blocked
+    // finishReason) arrive without usageMetadata yet prove upstream processed the
+    // request; they are relayed without accusing the account of context loss.
+    if response_is_blocked(response) {
+        return StreamVerdict::Healthy;
+    }
+
     if response_contains_context_loss_phrase(response) {
         return StreamVerdict::ContextLoss {
             observed_prompt_tokens: 0,
@@ -456,6 +526,12 @@ pub fn finalize_eof_verdict(
             expected_min_prompt_tokens: prof.expected_min_prompt_tokens,
             detail: "matched fresh-session phrase at EOF with missing usageMetadata".to_owned(),
         };
+    }
+    if collected_text.trim().is_empty() {
+        // An empty/aborted stream (in-band error frame, safety block, transport cut)
+        // carried no completion text; every genuine completion emits usageMetadata
+        // mid-stream, so a silent EOF here is not a fresh-session hallucination.
+        return StreamVerdict::Healthy;
     }
     StreamVerdict::ContextLoss {
         observed_prompt_tokens: 0,
@@ -492,6 +568,40 @@ pub fn extract_candidate_text(chunk: &Value) -> String {
         }
     }
     out
+}
+
+/// Upstream candidate finish reasons indicating a block/policy stop rather than a
+/// normal completion; such responses arrive without `usageMetadata` and are relayed as-is.
+const BLOCKED_FINISH_REASONS: &[&str] = &[
+    "SAFETY",
+    "PROHIBITED_CONTENT",
+    "BLOCKLIST",
+    "SPII",
+    "RECITATION",
+    "IMAGE_SAFETY",
+    "MALFORMED_FUNCTION_CALL",
+];
+
+/// Returns true when the response carries `promptFeedback.blockReason` or any candidate
+/// whose `finishReason` names a block/policy stop.
+fn response_is_blocked(response: &Value) -> bool {
+    if response
+        .get("promptFeedback")
+        .and_then(|pf| pf.get("blockReason"))
+        .is_some()
+    {
+        return true;
+    }
+    response
+        .get("candidates")
+        .and_then(Value::as_array)
+        .is_some_and(|candidates| {
+            candidates.iter().any(|c| {
+                c.get("finishReason")
+                    .and_then(|f| f.as_str())
+                    .is_some_and(|f| BLOCKED_FINISH_REASONS.contains(&f))
+            })
+        })
 }
 
 fn response_contains_context_loss_phrase(response: &Value) -> bool {
@@ -637,6 +747,46 @@ pub fn is_account_disabled_http_error(status: StatusCode, body: &[u8]) -> Option
     None
 }
 
+/// Returns false for IDE `User-Agent`s (`antigravity/<ver>` without `cli`/`aidev_client`),
+/// whose `fetchAvailableModels` responses carry a curated subset rather than the full
+/// account catalog; CLI and synthetic callers are treated as authoritative.
+pub fn is_authoritative_catalog_request(headers: &HeaderMap) -> bool {
+    let ua = headers
+        .get(http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    !(ua.contains("antigravity/") && !ua.contains("cli") && !ua.contains("aidev_client"))
+}
+
+/// Returns true only for genuine upstream model-not-found 404s on generation/model
+/// paths, so unrelated endpoint 404s never blacklist a model. An empty body counts;
+/// a JSON `error` body must carry a `not found`/`model`/`entity` message.
+pub fn is_model_not_found_http_error(
+    status: StatusCode,
+    body: &[u8],
+    is_generation_or_model_path: bool,
+) -> bool {
+    if status != StatusCode::NOT_FOUND || !is_generation_or_model_path {
+        return false;
+    }
+    if body.is_empty() {
+        return true;
+    }
+    let Ok(val) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    let Some(err) = val.get("error") else {
+        return false;
+    };
+    let msg = err
+        .get("message")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    msg.contains("not found") || msg.contains("model") || msg.contains("entity")
+}
+
 /// Returns true if an HTTP status + body represents quota exhaustion or model capacity exhaustion.
 pub fn is_quota_http_error(status: StatusCode, body: &[u8]) -> bool {
     if status == StatusCode::TOO_MANY_REQUESTS {
@@ -677,6 +827,11 @@ fn is_quota_or_capacity_error(status: StatusCode, err: &Value) -> bool {
 }
 
 /// Parses retry/cooldown duration, cooldown scope, and reason from headers or Google error JSON.
+///
+/// Duration precedence: JSON error metadata (`retryDelay`, `quotaResetDelay`,
+/// `quotaResetTimeStamp`, `Resets in ...`) is most authoritative. For group-scoped
+/// exhaustion the cached per-group reset is preferred over a short generic `Retry-After`;
+/// otherwise `Retry-After` wins, then the cached reset, then `fallback`.
 pub fn parse_quota_cooldown(
     headers: &HeaderMap,
     body: &[u8],
@@ -685,43 +840,41 @@ pub fn parse_quota_cooldown(
     model: Option<&str>,
     cached_reset_unix: Option<u64>,
 ) -> (Duration, QuotaScope, String) {
-    if let Some(ra) = headers
+    // Parsed first but applied later: a JSON body may carry a more authoritative
+    // reset delay and a group-level scope than a generic Retry-After.
+    let header_delay = headers
         .get(http::header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
-    {
-        if let Ok(secs) = ra.trim().parse::<u64>() {
-            let scope = model
-                .map(|_| QuotaScope::Model)
-                .unwrap_or(QuotaScope::Global);
-            return (
-                Duration::from_secs(secs.max(1)),
-                scope,
-                format!("Retry-After {secs}s"),
-            );
-        }
-        if let Some(target_unix) = parse_http_date_unix(ra.trim())
-            && target_unix > now
-        {
-            let scope = model
-                .map(|_| QuotaScope::Model)
-                .unwrap_or(QuotaScope::Global);
-            return (
-                Duration::from_secs(target_unix - now),
-                scope,
-                format!("Retry-After {ra}"),
-            );
-        }
-    }
+        .and_then(|ra| {
+            let ra = ra.trim();
+            if let Ok(secs) = ra.parse::<u64>() {
+                return Some((
+                    Duration::from_secs(secs.max(1)),
+                    format!("Retry-After {secs}s"),
+                ));
+            }
+            parse_http_date_unix(ra)
+                .filter(|&ts| ts > now)
+                .map(|ts| (Duration::from_secs(ts - now), format!("Retry-After {ra}")))
+        });
+    let cached_delay = || {
+        cached_reset_unix
+            .filter(|&ts| ts > now)
+            .map(|ts| Duration::from_secs(ts - now))
+    };
 
     let Ok(val) = serde_json::from_slice::<Value>(body) else {
         let scope = model
             .map(|_| QuotaScope::Model)
             .unwrap_or(QuotaScope::Global);
-        let dur = cached_reset_unix
-            .filter(|&ts| ts > now)
-            .map(|ts| Duration::from_secs(ts - now))
-            .unwrap_or(fallback);
-        return (dur, scope, "HTTP 429".to_owned());
+        return match header_delay {
+            Some((dur, reason)) => (dur, scope, reason),
+            None => (
+                cached_delay().unwrap_or(fallback),
+                scope,
+                "HTTP 429".to_owned(),
+            ),
+        };
     };
     let err = val.get("error").unwrap_or(&val);
     let msg = err
@@ -734,14 +887,43 @@ pub fn parse_quota_cooldown(
     if let Some(d) = extract_retry_delay_from_json(err, now) {
         return (d, scope, msg);
     }
-    let dur = cached_reset_unix
-        .filter(|&ts| ts > now)
-        .map(|ts| Duration::from_secs(ts - now))
+    let header_dur = header_delay.map(|(d, _)| d);
+    let dur = if matches!(scope, QuotaScope::Group(_)) {
+        cached_delay().or(header_dur).unwrap_or(fallback)
+    } else {
+        header_dur.or_else(cached_delay).unwrap_or(fallback)
+    };
+    (dur, scope, msg)
+}
+
+/// Classifies an in-band SSE/JSON quota `error` object the same way
+/// `parse_quota_cooldown` classifies HTTP quota errors: delay, scope, and reason.
+pub fn parse_in_band_quota_error(
+    err: &Value,
+    fallback: Duration,
+    now: u64,
+    model: Option<&str>,
+    cached_reset_unix: Option<u64>,
+) -> (Duration, QuotaScope, String) {
+    let msg = err
+        .get("message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("RESOURCE_EXHAUSTED")
+        .to_owned();
+    let scope = classify_quota_scope(&msg, model);
+    let dur = extract_retry_delay_from_json(err, now)
+        .or_else(|| {
+            cached_reset_unix
+                .filter(|&ts| ts > now)
+                .map(|ts| Duration::from_secs(ts - now))
+        })
         .unwrap_or(fallback);
     (dur, scope, msg)
 }
 
-fn classify_quota_scope(msg: &str, model: Option<&str>) -> QuotaScope {
+/// Classifies a quota error message into `Model` (`"on this model"`), `Group`
+/// (`"Individual quota reached"` mapped via `model_quota_group`), or `Global`.
+pub fn classify_quota_scope(msg: &str, model: Option<&str>) -> QuotaScope {
     let lower = msg.to_ascii_lowercase();
     if lower.contains("individual quota reached")
         || (lower.contains("quota reached") && !lower.contains("on this model"))
@@ -1126,19 +1308,43 @@ mod tests {
 
     #[test]
     fn extracts_available_models_from_map_and_array_forms() {
-        let map_body = br#"{"models":{"gemini-3.8-flash-low":{"displayName":"x"},"gemini-4-argon-disabled":{}}}"#;
+        let map_body = br#"{"models":{"gemini-3.8-flash-low":{"displayName":"x"},"gemini-4-argon-disabled":{},"gemini-4-argon-high":{"disabled":true}}}"#;
         let set = extract_available_models(map_body).unwrap();
         assert!(set.contains("gemini-3.8-flash-low"));
-        assert!(set.contains("gemini-4-argon-disabled"));
-        assert_eq!(set.len(), 2);
+        assert!(!set.contains("gemini-4-argon-disabled"));
+        assert!(!set.contains("gemini-4-argon-high"));
+        assert_eq!(set.len(), 1);
 
-        let arr_body = br#"{"availableModels":[{"modelId":"gemini-4-neon-high"},{"name":"models/claude-sonnet-4-6"}]}"#;
+        let arr_body = br#"{"availableModels":[{"modelId":"gemini-4-neon-high"},{"name":"models/claude-sonnet-4-6"},{"modelId":"gemini-4-neon-low","disabled":true},{"modelId":"models/gemini-4-carbon-disabled"}]}"#;
         let set2 = extract_available_models(arr_body).unwrap();
         assert!(set2.contains("gemini-4-neon-high"));
         assert!(set2.contains("claude-sonnet-4-6"));
+        assert!(!set2.contains("gemini-4-neon-low"));
+        assert!(!set2.contains("gemini-4-carbon-disabled"));
+        assert_eq!(set2.len(), 2);
+
+        // A non-empty catalog of only disabled placeholders records zero active models.
+        let only_disabled = br#"{"models":{"gemini-4-carbon-disabled":{}}}"#;
+        assert_eq!(
+            extract_available_models(only_disabled),
+            Some(std::collections::BTreeSet::new())
+        );
 
         assert!(extract_available_models(br#"{"models":{}}"#).is_none());
         assert!(extract_available_models(b"not json").is_none());
+
+        // Raw entries keep disabled placeholders visible for catalog synthesis.
+        let entries = extract_available_model_entries(map_body).unwrap();
+        assert_eq!(entries.len(), 3);
+        let argon_disabled = entries
+            .iter()
+            .find(|(id, _)| id == "gemini-4-argon-disabled")
+            .map(|(_, e)| e)
+            .unwrap();
+        assert!(is_disabled_model_entry(
+            "gemini-4-argon-disabled",
+            argon_disabled
+        ));
     }
 
     #[test]
@@ -1270,6 +1476,364 @@ mod tests {
                 .unwrap()
                 .max_prompt_tokens,
             30_000
+        );
+    }
+
+    #[test]
+    fn inspect_request_normalizes_model_ids_from_json_and_path() {
+        let body = serde_json::to_vec(&json!({
+            "model": "models/gemini-4-neon-high",
+            "request": {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}
+        }))
+        .unwrap();
+        let insp = inspect_request("/v1internal:generateContent", &body, 60_000);
+        assert_eq!(insp.model.as_deref(), Some("gemini-4-neon-high"));
+
+        let nested = serde_json::to_vec(&json!({
+            "request": {
+                "model": "  models/claude-sonnet-4-6  ",
+                "contents": [{"role": "user", "parts": [{"text": "hi"}]}]
+            }
+        }))
+        .unwrap();
+        let insp2 = inspect_request("/v1internal:streamGenerateContent", &nested, 60_000);
+        assert_eq!(insp2.model.as_deref(), Some("claude-sonnet-4-6"));
+
+        // Path model wins when JSON omits it; both go through the same normalization.
+        let no_model = serde_json::to_vec(&json!({
+            "request": {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}
+        }))
+        .unwrap();
+        let insp3 = inspect_request(
+            "/v1internal/models/gemini-4-carbon-high:streamGenerateContent?alt=sse",
+            &no_model,
+            60_000,
+        );
+        assert_eq!(insp3.model.as_deref(), Some("gemini-4-carbon-high"));
+
+        // Blank JSON model ids collapse to the path model rather than Some("").
+        let blank = serde_json::to_vec(&json!({
+            "model": "   ",
+            "request": {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}
+        }))
+        .unwrap();
+        let insp4 = inspect_request(
+            "/v1internal/models/gemini-4-carbon-high:generateContent",
+            &blank,
+            60_000,
+        );
+        assert_eq!(insp4.model.as_deref(), Some("gemini-4-carbon-high"));
+    }
+
+    #[test]
+    fn catalog_authority_distinguishes_cli_from_ide_user_agents() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            http::header::USER_AGENT,
+            http::HeaderValue::from_static("antigravity/1.5.13 darwin/arm64"),
+        );
+        assert!(!is_authoritative_catalog_request(&h));
+
+        h.insert(
+            http::header::USER_AGENT,
+            http::HeaderValue::from_static("antigravity/cli/1.5.13 darwin/arm64"),
+        );
+        assert!(is_authoritative_catalog_request(&h));
+
+        h.insert(
+            http::header::USER_AGENT,
+            http::HeaderValue::from_static("antigravity/1.0 aidev_client/2.0"),
+        );
+        assert!(is_authoritative_catalog_request(&h));
+
+        h.insert(
+            http::header::USER_AGENT,
+            http::HeaderValue::from_static("mock-agy/1.0"),
+        );
+        assert!(is_authoritative_catalog_request(&h));
+
+        assert!(is_authoritative_catalog_request(&HeaderMap::new()));
+    }
+
+    #[test]
+    fn model_not_found_detection_is_conservative() {
+        assert!(is_model_not_found_http_error(
+            StatusCode::NOT_FOUND,
+            br#"{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}"#,
+            true
+        ));
+        assert!(is_model_not_found_http_error(
+            StatusCode::NOT_FOUND,
+            br#"{"error":{"message":"Model gemini-4-carbon-high not found"}}"#,
+            true
+        ));
+        assert!(is_model_not_found_http_error(
+            StatusCode::NOT_FOUND,
+            b"",
+            true
+        ));
+        // Unrelated 404s never blacklist a model.
+        assert!(!is_model_not_found_http_error(
+            StatusCode::NOT_FOUND,
+            br#"{"error":{"code":404,"message":"Permission denied on resource","status":"PERMISSION_DENIED"}}"#,
+            true
+        ));
+        assert!(!is_model_not_found_http_error(
+            StatusCode::NOT_FOUND,
+            b"<html>404</html>",
+            true
+        ));
+        assert!(!is_model_not_found_http_error(
+            StatusCode::NOT_FOUND,
+            b"",
+            false
+        ));
+        assert!(!is_model_not_found_http_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            br#"{"error":{"message":"Model not found"}}"#,
+            true
+        ));
+    }
+
+    fn guarded_profile() -> ContextProfile {
+        let turns: Vec<Value> = (0..6)
+            .map(|_| json!({"role": "user", "parts": [{"text": "x".repeat(25_000)}]}))
+            .collect();
+        let req = serde_json::to_vec(&json!({
+            "model": "gemini-4-carbon-high",
+            "request": { "contents": turns }
+        }))
+        .unwrap();
+        let prof = inspect_request("/v1internal:streamGenerateContent?alt=sse", &req, 60_000)
+            .context_profile
+            .unwrap();
+        assert!(prof.guard_active);
+        prof
+    }
+
+    #[test]
+    fn guarded_stream_treats_non_quota_errors_and_blocks_as_healthy() {
+        let prof = guarded_profile();
+
+        // Non-quota in-band error frames are relayed, never classified as context loss.
+        for err in [
+            json!({"error": {"code": 400, "status": "INVALID_ARGUMENT", "message": "bad request"}}),
+            json!({"error": {"code": 500, "status": "INTERNAL", "message": "internal boom"}}),
+            json!({"error": {"code": 400, "status": "CORTEX_STEP_TYPE_UNSPECIFIED", "message": "unknown step"}}),
+        ] {
+            assert_eq!(
+                evaluate_chunk_json(&err, Some(&prof), Duration::from_secs(60)),
+                StreamVerdict::Healthy
+            );
+        }
+
+        // Quota error frames still classify as in-band quota errors.
+        let quota =
+            json!({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "slow down"}});
+        assert!(matches!(
+            evaluate_chunk_json(&quota, Some(&prof), Duration::from_secs(60)),
+            StreamVerdict::InBandQuotaError { .. }
+        ));
+
+        // Safety/policy-blocked responses without usageMetadata are healthy relays.
+        for blocked in [
+            json!({"response": {"candidates": [{"finishReason": "SAFETY"}]}}),
+            json!({"response": {"candidates": [{"finishReason": "PROHIBITED_CONTENT"}]}}),
+            json!({"response": {"candidates": [{"finishReason": "RECITATION"}]}}),
+            json!({"response": {"candidates": [{"finishReason": "MALFORMED_FUNCTION_CALL"}]}}),
+            json!({"response": {"promptFeedback": {"blockReason": "SAFETY"}}}),
+            json!({"promptFeedback": {"blockReason": "PROHIBITED_CONTENT"}}),
+        ] {
+            assert_eq!(
+                evaluate_chunk_json(&blocked, Some(&prof), Duration::from_secs(60)),
+                StreamVerdict::Healthy
+            );
+        }
+
+        // Normal finish reasons still wait for more signal.
+        let normal = json!({"response": {"candidates": [{"finishReason": "STOP"}]}});
+        assert_eq!(
+            evaluate_chunk_json(&normal, Some(&prof), Duration::from_secs(60)),
+            StreamVerdict::NeedMore
+        );
+    }
+
+    #[test]
+    fn eof_verdict_still_catches_loss_but_not_empty_streams() {
+        let prof = guarded_profile();
+
+        // Empty/aborted EOF without usageMetadata is not a fresh-session hallucination.
+        assert_eq!(
+            finalize_eof_verdict(Some(&prof), ""),
+            StreamVerdict::Healthy
+        );
+        assert_eq!(
+            finalize_eof_verdict(Some(&prof), "   \n "),
+            StreamVerdict::Healthy
+        );
+
+        // Fresh-session phrases still flag context loss.
+        assert!(matches!(
+            finalize_eof_verdict(Some(&prof), "This is the start of our conversation"),
+            StreamVerdict::ContextLoss { .. }
+        ));
+        assert!(matches!(
+            finalize_eof_verdict(Some(&prof), "这是我们当前对话的起始"),
+            StreamVerdict::ContextLoss { .. }
+        ));
+
+        // A whole non-empty text response with zero usageMetadata still flags loss.
+        assert!(matches!(
+            finalize_eof_verdict(Some(&prof), "here is a complete answer"),
+            StreamVerdict::ContextLoss { .. }
+        ));
+
+        // Real low promptTokenCount still flags loss mid-stream.
+        let dropped = json!({"response": {"usageMetadata": {"promptTokenCount": 19_190}}});
+        assert!(matches!(
+            evaluate_chunk_json(&dropped, Some(&prof), Duration::from_secs(60)),
+            StreamVerdict::ContextLoss { .. }
+        ));
+        // Mid-stream fresh-session candidate text without usageMetadata still flags loss.
+        let phrase = json!({"response": {"candidates": [{"content": {"parts": [{"text": "this is the start of our conversation"}]}}]}});
+        assert!(matches!(
+            evaluate_chunk_json(&phrase, Some(&prof), Duration::from_secs(60)),
+            StreamVerdict::ContextLoss { .. }
+        ));
+    }
+
+    #[test]
+    fn quota_cooldown_prefers_json_scope_and_delay_over_retry_after() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::RETRY_AFTER,
+            http::HeaderValue::from_static("60"),
+        );
+
+        // JSON group scope + "Resets in 155h" wins over a generic Retry-After: 60.
+        let body = br#"{"error":{"code":429,"message":"Individual quota reached. Resets in 155h29m10s.","status":"RESOURCE_EXHAUSTED"}}"#;
+        let (dur, scope, reason) = parse_quota_cooldown(
+            &headers,
+            body,
+            Duration::from_secs(60),
+            1_000,
+            Some("gemini-4-carbon-high"),
+            None,
+        );
+        assert_eq!(dur, Duration::from_secs(155 * 3600 + 29 * 60 + 10));
+        assert_eq!(scope, QuotaScope::Group("gemini"));
+        assert!(reason.contains("Individual quota reached"));
+
+        // Group-scoped exhaustion without a JSON delay prefers the cached group reset
+        // over a short generic Retry-After.
+        let body_group = br#"{"error":{"code":429,"message":"Individual quota reached.","status":"RESOURCE_EXHAUSTED"}}"#;
+        let (dur2, scope2, _) = parse_quota_cooldown(
+            &headers,
+            body_group,
+            Duration::from_secs(60),
+            1_000,
+            Some("gemini-4-carbon-high"),
+            Some(91_000),
+        );
+        assert_eq!(dur2, Duration::from_secs(90_000));
+        assert_eq!(scope2, QuotaScope::Group("gemini"));
+
+        // Model-scoped errors still honor Retry-After ahead of the cached reset.
+        let body_model = br#"{"error":{"code":429,"message":"You have exhausted your capacity on this model.","status":"RESOURCE_EXHAUSTED"}}"#;
+        let (dur3, scope3, reason3) = parse_quota_cooldown(
+            &headers,
+            body_model,
+            Duration::from_secs(60),
+            1_000,
+            Some("gemini-4-carbon-high"),
+            Some(91_000),
+        );
+        assert_eq!(dur3, Duration::from_secs(60));
+        assert_eq!(scope3, QuotaScope::Model);
+        assert!(reason3.contains("exhausted your capacity"));
+
+        // Non-JSON body keeps honoring Retry-After verbatim.
+        let (dur4, scope4, reason4) = parse_quota_cooldown(
+            &headers,
+            b"slow down",
+            Duration::from_secs(30),
+            1_000,
+            Some("gemini-4-carbon-high"),
+            None,
+        );
+        assert_eq!(dur4, Duration::from_secs(60));
+        assert_eq!(scope4, QuotaScope::Model);
+        assert_eq!(reason4, "Retry-After 60s");
+
+        // The in-band classifier applies the same delay + scope extraction.
+        let err_json: Value = serde_json::from_slice(body).unwrap();
+        let (dur5, scope5, _) = parse_in_band_quota_error(
+            err_json.get("error").unwrap(),
+            Duration::from_secs(60),
+            1_000,
+            Some("gemini-4-carbon-high"),
+            None,
+        );
+        assert_eq!(dur5, Duration::from_secs(155 * 3600 + 29 * 60 + 10));
+        assert_eq!(scope5, QuotaScope::Group("gemini"));
+    }
+
+    #[test]
+    fn session_key_distinguishes_instructions_tools_and_families() {
+        let contents = vec![
+            json!({"role": "user", "parts": [{"text": "hi"}]}),
+            json!({"role": "model", "parts": [{"text": "ok"}]}),
+        ];
+        let base = json!({"request": {"contents": contents}});
+        let k_gemini = compute_session_key(&base, Some("gemini-4-carbon-high"), &contents);
+        let k_claude = compute_session_key(&base, Some("claude-sonnet-4-6"), &contents);
+        let k_gpt = compute_session_key(&base, Some("gpt-oss-120b"), &contents);
+        let k_flash = compute_session_key(&base, Some("gemini-3.8-flash-low"), &contents);
+        assert_ne!(k_gemini, k_claude);
+        assert_ne!(k_gemini, k_gpt);
+        assert_ne!(k_claude, k_gpt);
+        assert_ne!(k_gemini, k_flash);
+
+        // Different systemInstruction -> different session even with identical first turn.
+        let with_si = json!({
+            "request": {
+                "systemInstruction": {"parts": [{"text": "workspace rules"}]},
+                "contents": contents
+            }
+        });
+        assert_ne!(
+            compute_session_key(&with_si, Some("gemini-4-carbon-high"), &contents),
+            k_gemini
+        );
+        let with_si_top = json!({
+            "systemInstruction": {"parts": [{"text": "workspace rules"}]},
+            "request": {"contents": contents}
+        });
+        assert_eq!(
+            compute_session_key(&with_si_top, Some("gemini-4-carbon-high"), &contents),
+            compute_session_key(&with_si, Some("gemini-4-carbon-high"), &contents)
+        );
+
+        // Different tool count -> different session.
+        let with_tools = json!({
+            "request": {
+                "tools": [{"name": "a"}, {"name": "b"}],
+                "contents": contents
+            }
+        });
+        assert_ne!(
+            compute_session_key(&with_tools, Some("gemini-4-carbon-high"), &contents),
+            k_gemini
+        );
+
+        // Compaction keeps contents[0] constant -> same session key survives.
+        let compacted = vec![
+            contents[0].clone(),
+            json!({"role": "model", "parts": [{"text": "summary"}]}),
+        ];
+        assert_eq!(
+            compute_session_key(&base, Some("gemini-4-carbon-high"), &compacted),
+            k_gemini
         );
     }
 }
