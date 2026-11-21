@@ -52,6 +52,7 @@ fn make_account(email: &str, token: &str, project_id: &str) -> AccountRecord {
         quota_buckets: Vec::new(),
         available_models: None,
         unsupported_models: std::collections::BTreeSet::new(),
+        account_tier: None,
         five_hour_window_until: BTreeMap::new(),
     }
 }

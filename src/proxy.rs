@@ -30,8 +30,9 @@ use crate::probe::{
     refresh_all_quotas_via_agy, warmup_account_five_hour_window,
 };
 use crate::replay::{
-    extract_project_from_load_code_assist, extract_verification_required_from_load_code_assist,
-    filter_request_headers, filter_response_headers, prepare_body_for_account,
+    extract_current_tier_from_load_code_assist, extract_project_from_load_code_assist,
+    extract_verification_required_from_load_code_assist, filter_request_headers,
+    filter_response_headers, prepare_body_for_account,
 };
 use crate::store::{
     AccountRecord, AccountSnapshot, AccountStore, AutoRefreshConfig, DisableKind,
@@ -1316,11 +1317,15 @@ async fn execute_passthrough_loop(
             if ctx.inspection.is_load_code_assist {
                 let verif = extract_verification_required_from_load_code_assist(&resp_bytes);
                 let project = extract_project_from_load_code_assist(&resp_bytes);
-                if verif.is_some() || project.is_some() {
+                let tier = extract_current_tier_from_load_code_assist(&resp_bytes);
+                if verif.is_some() || project.is_some() || tier.is_some() {
                     let mut store = ctx.state.store.write().await;
                     let mut changed = false;
                     if let Some(project_id) = project {
                         changed |= store.update_project(&snap.email, project_id);
+                    }
+                    if let Some(t) = tier {
+                        changed |= store.update_account_tier(&snap.email, &t);
                     }
                     if let Some(reason) = verif {
                         let _ = store.disable_account(

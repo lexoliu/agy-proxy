@@ -1248,7 +1248,7 @@ async fn run_serve_with_graceful_shutdown(
         if mode == ShutdownMode::Restart {
             // Yield slightly so Axum drops the listening TcpListener before child binds.
             tokio::time::sleep(Duration::from_millis(20)).await;
-            if let Err(err) = spawn_replacement_process() {
+            if let Err(err) = spawn_replacement_process(grace_timeout) {
                 tracing::error!(%err, "failed spawning replacement agy-proxy process");
             }
         }
@@ -1296,7 +1296,11 @@ fn replacement_log_stdio() -> (Stdio, Stdio) {
                 .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
                 .join("agy-proxy.log")
         });
-    match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+    match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
         Ok(f) => match f.try_clone() {
             Ok(f2) => (Stdio::from(f), Stdio::from(f2)),
             Err(_) => (Stdio::null(), Stdio::from(f)),
@@ -1305,13 +1309,16 @@ fn replacement_log_stdio() -> (Stdio, Stdio) {
     }
 }
 
-fn spawn_replacement_process() -> Result<(), ProxyError> {
+fn spawn_replacement_process(drain_grace: Duration) -> Result<(), ProxyError> {
     let exe = resolve_self_executable()?;
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let (stdout, stderr) = replacement_log_stdio();
+    // The listen socket stays bound until the old process finishes draining, so the
+    // child's bind retry window must cover the whole grace period plus startup slack.
+    let rebind_wait_ms = drain_grace.as_millis() as u64 + 30_000;
     let mut cmd = std::process::Command::new(&exe);
     cmd.args(&args)
-        .env(REBIND_WAIT_ENV, "5000")
+        .env(REBIND_WAIT_ENV, rebind_wait_ms.to_string())
         .stdin(Stdio::null())
         .stdout(stdout)
         .stderr(stderr);
