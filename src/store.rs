@@ -878,6 +878,10 @@ pub struct AccountStore {
     active_model: Option<String>,
     auto_refresh: AutoRefreshConfig,
     accounts: Vec<AccountRecord>,
+    /// Per-account async mutexes serializing OAuth token refreshes (in-memory only,
+    /// keyed by lowercased email) shared by proxy and probe refresh paths.
+    refresh_locks:
+        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl AccountStore {
@@ -891,6 +895,7 @@ impl AccountStore {
                     active_model: state.active_model,
                     auto_refresh: state.auto_refresh,
                     accounts: state.accounts,
+                    refresh_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
                 })
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self {
@@ -898,6 +903,7 @@ impl AccountStore {
                 active_model: None,
                 auto_refresh: AutoRefreshConfig::default(),
                 accounts: Vec::new(),
+                refresh_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
             }),
             Err(err) => Err(ProxyError::Io(err)),
         }
@@ -910,7 +916,15 @@ impl AccountStore {
             active_model: None,
             auto_refresh: AutoRefreshConfig::default(),
             accounts,
+            refresh_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
+    }
+
+    /// Returns the per-account async mutex serializing OAuth token refreshes for `email`.
+    pub fn refresh_lock_for(&self, email: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        let key = email.to_ascii_lowercase();
+        let mut map = self.refresh_locks.lock().unwrap_or_else(|e| e.into_inner());
+        std::sync::Arc::clone(map.entry(key).or_default())
     }
 
     pub fn path(&self) -> &Path {
@@ -1616,11 +1630,18 @@ impl AccountStore {
     }
 
     /// Marks a `PENDING_RECOVERY_TEST` account as verified healthy and eligible again.
+    /// Permanent bans and manual disables are deliberate operator-visible states a
+    /// passing probe must not clear; only the recovery flag drops in those cases.
     pub fn mark_recovery_passed(&mut self, email: &str) {
         if let Some(acc) = self.find_mut(email) {
-            acc.disabled_until_unix = None;
-            acc.disabled_kind = None;
-            acc.disabled_reason = None;
+            if !matches!(
+                acc.disabled_kind,
+                Some(DisableKind::Banned | DisableKind::Manual)
+            ) {
+                acc.disabled_until_unix = None;
+                acc.disabled_kind = None;
+                acc.disabled_reason = None;
+            }
             acc.pending_recovery_test = false;
         }
     }
@@ -3061,5 +3082,85 @@ mod tests {
                 needs_quota_precheck: true
             }
         );
+    }
+
+    #[test]
+    fn refresh_lock_for_is_per_account_and_case_insensitive() {
+        let store = AccountStore::new(PathBuf::from("/tmp/unused.json"), Vec::new());
+        let lock_a = store.refresh_lock_for("A@Example.com");
+        let lock_a2 = store.refresh_lock_for("a@example.COM");
+        let lock_b = store.refresh_lock_for("b@example.com");
+        // Same email modulo case shares one mutex; different emails do not.
+        assert!(std::sync::Arc::ptr_eq(&lock_a, &lock_a2));
+        assert!(!std::sync::Arc::ptr_eq(&lock_a, &lock_b));
+        // Holding one account's refresh lock never blocks another account's.
+        let guard_a = lock_a.try_lock().unwrap();
+        assert!(lock_b.try_lock().is_ok());
+        drop(guard_a);
+    }
+
+    #[test]
+    fn mark_recovery_passed_clears_context_loss_but_preserves_manual_and_banned() {
+        let now = 10_000u64;
+        let mut store = AccountStore::new(
+            PathBuf::from("/tmp/unused.json"),
+            vec![
+                dummy_account("ctx@example.com"),
+                dummy_account("manual@example.com"),
+                dummy_account("banned@example.com"),
+            ],
+        );
+        store
+            .disable_account(
+                "ctx@example.com",
+                DisableKind::ContextLoss,
+                Duration::from_secs(60),
+                "prompt dropped".to_owned(),
+                now,
+            )
+            .unwrap();
+        store
+            .disable_account(
+                "manual@example.com",
+                DisableKind::Manual,
+                Duration::from_secs(3_600),
+                "operator hold".to_owned(),
+                now,
+            )
+            .unwrap();
+        store
+            .disable_account(
+                "banned@example.com",
+                DisableKind::Banned,
+                Duration::ZERO,
+                "ToS".to_owned(),
+                now,
+            )
+            .unwrap();
+
+        store.mark_recovery_passed("ctx@example.com");
+        store.mark_recovery_passed("manual@example.com");
+        store.mark_recovery_passed("banned@example.com");
+
+        // Context-loss disable + recovery flag fully cleared.
+        let ctx = &store.accounts()[0];
+        assert!(ctx.disabled_kind.is_none());
+        assert!(ctx.disabled_until_unix.is_none());
+        assert!(ctx.disabled_reason.is_none());
+        assert!(!ctx.pending_recovery_test);
+
+        // Manual disable preserved; only the recovery flag clears.
+        let manual = &store.accounts()[1];
+        assert_eq!(manual.disabled_kind, Some(DisableKind::Manual));
+        assert_eq!(manual.disabled_until_unix, Some(now + 3_600));
+        assert_eq!(manual.disabled_reason.as_deref(), Some("operator hold"));
+        assert!(!manual.pending_recovery_test);
+
+        // Permanent ban preserved.
+        let banned = &store.accounts()[2];
+        assert_eq!(banned.disabled_kind, Some(DisableKind::Banned));
+        assert_eq!(banned.disabled_until_unix, Some(u64::MAX));
+        assert_eq!(banned.disabled_reason.as_deref(), Some("ToS"));
+        assert!(!banned.pending_recovery_test);
     }
 }
