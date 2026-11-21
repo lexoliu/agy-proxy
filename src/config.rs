@@ -296,6 +296,8 @@ pub enum AutoRefreshAction {
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
     pub upstream_base: String,
+    /// OAuth2 token endpoint used for access-token refreshes (overridable for tests).
+    pub oauth_token_url: String,
     pub agy_bin: String,
     pub context_loss_cooldown: Duration,
     pub default_quota_cooldown: Duration,
