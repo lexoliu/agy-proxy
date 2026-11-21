@@ -807,6 +807,45 @@ pub fn format_account_meta_line(
     format!("  {}", parts.join(" · "))
 }
 
+/// Normalizes a raw upstream subscription tier id into a short display label.
+///
+/// Upstream reports composite `"{current}+{paid}"` ids (e.g. `"free-tier+g1-pro-tier"`);
+/// the paid suffix wins when present. Known ids map to `FREE`/`PRO`/`ULTRA`/`ULTRA-LITE`;
+/// anything else loses an optional `g1-` prefix and `-tier` suffix and uppercases
+/// (`"standard-tier"` -> `"STANDARD"`). Returns `None` when nothing displayable remains.
+pub fn format_tier_label(raw_tier: &str) -> Option<String> {
+    let trimmed = raw_tier.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let token = if trimmed.contains('+') {
+        let paid = trimmed.rsplit('+').next().unwrap_or_default().trim();
+        if paid.is_empty() {
+            trimmed.trim_end_matches('+').trim()
+        } else {
+            paid
+        }
+    } else {
+        trimmed
+    };
+    let normalized = token.to_ascii_lowercase();
+    let label = match normalized.as_str() {
+        "free-tier" | "free" => "FREE".to_owned(),
+        "g1-pro-tier" | "pro-tier" | "pro" => "PRO".to_owned(),
+        "g1-ultra-tier" | "ultra-tier" | "ultra" => "ULTRA".to_owned(),
+        "g1-ultra-lite-tier" | "ultra-lite-tier" | "ultra-lite" => "ULTRA-LITE".to_owned(),
+        other => {
+            let core = other.strip_prefix("g1-").unwrap_or(other);
+            let core = core.strip_suffix("-tier").unwrap_or(core);
+            if core.is_empty() {
+                return None;
+            }
+            core.to_ascii_uppercase()
+        }
+    };
+    Some(label)
+}
+
 /// On-disk JSON envelope for multi-account state.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StateFile {
@@ -2241,6 +2280,46 @@ mod tests {
         assert!(meta.contains("project=proj-x"));
         assert!(meta.contains("token expires in 10m"));
         assert!(meta.contains("probed 5s ago"));
+    }
+
+    #[test]
+    fn format_tier_label_normalizes_known_composite_and_unknown_tiers() {
+        // Bare ids.
+        assert_eq!(format_tier_label("free-tier").as_deref(), Some("FREE"));
+        assert_eq!(format_tier_label("g1-pro-tier").as_deref(), Some("PRO"));
+        assert_eq!(format_tier_label("g1-ultra-tier").as_deref(), Some("ULTRA"));
+        assert_eq!(
+            format_tier_label("g1-ultra-lite-tier").as_deref(),
+            Some("ULTRA-LITE")
+        );
+        // Composite `"{current}+{paid}"` ids resolve to the paid suffix.
+        assert_eq!(
+            format_tier_label("free-tier+g1-pro-tier").as_deref(),
+            Some("PRO")
+        );
+        assert_eq!(format_tier_label("+g1-pro-tier").as_deref(), Some("PRO"));
+        assert_eq!(
+            format_tier_label("free-tier+g1-ultra-tier").as_deref(),
+            Some("ULTRA")
+        );
+        assert_eq!(
+            format_tier_label("free-tier+g1-ultra-lite-tier").as_deref(),
+            Some("ULTRA-LITE")
+        );
+        // Unknown ids strip `g1-` / `-tier` and uppercase.
+        assert_eq!(
+            format_tier_label("standard-tier").as_deref(),
+            Some("STANDARD")
+        );
+        assert_eq!(
+            format_tier_label("g1-enterprise-tier").as_deref(),
+            Some("ENTERPRISE")
+        );
+        // A dangling `+` falls back to the current tier; blank input yields no label.
+        assert_eq!(format_tier_label("free-tier+").as_deref(), Some("FREE"));
+        assert_eq!(format_tier_label(""), None);
+        assert_eq!(format_tier_label("   "), None);
+        assert_eq!(format_tier_label("+"), None);
     }
 
     #[test]

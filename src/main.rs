@@ -27,7 +27,8 @@ use agy_proxy::proxy::{
 };
 use agy_proxy::store::{
     AccountStore, AutoRefreshConfig, DisableKind, FiveHourWindowState, QuotaBucket, UsageTotals,
-    format_account_meta_line, format_duration_compact, format_quota_bar, now_unix,
+    format_account_meta_line, format_duration_compact, format_quota_bar, format_tier_label,
+    now_unix,
 };
 
 const RECOVERY_POLL_INTERVAL: Duration = Duration::from_secs(60);
@@ -889,6 +890,8 @@ struct AccountDisplayItem {
     #[serde(default)]
     label: Option<String>,
     #[serde(default)]
+    account_tier: Option<String>,
+    #[serde(default)]
     project_id: String,
     #[serde(default)]
     expires_at_unix: u64,
@@ -909,6 +912,7 @@ impl AccountDisplayItem {
                 index,
                 email: acc.email.clone(),
                 label: acc.label.clone(),
+                account_tier: acc.account_tier.clone(),
                 project_id: acc.project_id.clone(),
                 expires_at_unix: acc.expires_at_unix,
                 status: acc.status_summary_at(now),
@@ -965,6 +969,23 @@ fn format_status_badge(status: &str, s: &AnsiStyle) -> String {
         ("•", "1")
     };
     s.paint(code, &format!("{icon} {status}"))
+}
+
+/// Renders a ` [TIER]` badge for the account header line, styled by tier; empty when unknown.
+fn format_tier_badge(raw_tier: Option<&str>, s: &AnsiStyle) -> String {
+    match raw_tier.and_then(format_tier_label) {
+        None => String::new(),
+        Some(label) => {
+            let badge = match label.as_str() {
+                "ULTRA" => s.paint("1;35", "[ULTRA]"),
+                "ULTRA-LITE" => s.paint("35", "[ULTRA-LITE]"),
+                "PRO" => s.paint("1;34", "[PRO]"),
+                "FREE" => s.dim("[FREE]"),
+                _ => s.paint("36", &format!("[{label}]")),
+            };
+            format!(" {badge}")
+        }
+    }
 }
 
 fn format_bucket_reset(bucket: &QuotaBucket, now: u64, depleted: bool, s: &AnsiStyle) -> String {
@@ -1044,7 +1065,8 @@ fn print_accounts_view(
             .map(|l| format!(" {}", s.dim(&format!("[{l}]"))))
             .unwrap_or_default();
         let status = format_status_badge(&item.status, &s);
-        println!("{idx_tag} {email}{label}  {status}");
+        let tier = format_tier_badge(item.account_tier.as_deref(), &s);
+        println!("{idx_tag} {email}{tier}{label}  {status}");
 
         if item.quota_buckets.is_empty() {
             if item.status.starts_with("NEEDS_VERIFICATION") {
@@ -1480,6 +1502,75 @@ mod tests {
         assert!(
             refused.is_none(),
             "connection refused must map to Ok(None), got {refused:?}"
+        );
+    }
+
+    /// `account_tier` is optional in status JSON so older proxies and saved-state
+    /// fallbacks without the field still deserialize.
+    #[test]
+    fn account_display_item_tier_deserializes_optionally() {
+        let without: AccountDisplayItem =
+            serde_json::from_str(r#"{"index":0,"email":"a@example.com","status":"READY"}"#)
+                .unwrap();
+        assert_eq!(without.account_tier, None);
+
+        let with: AccountDisplayItem = serde_json::from_str(
+            r#"{"index":0,"email":"a@example.com","status":"READY","account_tier":"free-tier+g1-pro-tier"}"#,
+        )
+        .unwrap();
+        assert_eq!(with.account_tier.as_deref(), Some("free-tier+g1-pro-tier"));
+
+        let null: AccountDisplayItem = serde_json::from_str(
+            r#"{"index":0,"email":"a@example.com","status":"READY","account_tier":null}"#,
+        )
+        .unwrap();
+        assert_eq!(null.account_tier, None);
+    }
+
+    #[test]
+    fn format_tier_badge_styles_known_tiers() {
+        let plain = AnsiStyle { color: false };
+        assert_eq!(format_tier_badge(None, &plain), "");
+        assert_eq!(format_tier_badge(Some(""), &plain), "");
+        assert_eq!(
+            format_tier_badge(Some("free-tier+g1-pro-tier"), &plain),
+            " [PRO]"
+        );
+        assert_eq!(
+            format_tier_badge(Some("free-tier+g1-ultra-tier"), &plain),
+            " [ULTRA]"
+        );
+        assert_eq!(
+            format_tier_badge(Some("free-tier+g1-ultra-lite-tier"), &plain),
+            " [ULTRA-LITE]"
+        );
+        assert_eq!(format_tier_badge(Some("free-tier"), &plain), " [FREE]");
+        assert_eq!(
+            format_tier_badge(Some("standard-tier"), &plain),
+            " [STANDARD]"
+        );
+
+        let colored = AnsiStyle { color: true };
+        assert_eq!(format_tier_badge(None, &colored), "");
+        assert_eq!(
+            format_tier_badge(Some("free-tier+g1-pro-tier"), &colored),
+            " \u{1b}[1;34m[PRO]\u{1b}[0m"
+        );
+        assert_eq!(
+            format_tier_badge(Some("free-tier+g1-ultra-tier"), &colored),
+            " \u{1b}[1;35m[ULTRA]\u{1b}[0m"
+        );
+        assert_eq!(
+            format_tier_badge(Some("free-tier+g1-ultra-lite-tier"), &colored),
+            " \u{1b}[35m[ULTRA-LITE]\u{1b}[0m"
+        );
+        assert_eq!(
+            format_tier_badge(Some("free-tier"), &colored),
+            " \u{1b}[2m[FREE]\u{1b}[0m"
+        );
+        assert_eq!(
+            format_tier_badge(Some("standard-tier"), &colored),
+            " \u{1b}[36m[STANDARD]\u{1b}[0m"
         );
     }
 }
