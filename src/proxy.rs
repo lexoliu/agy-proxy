@@ -57,6 +57,8 @@ pub struct ControlHandles {
     pub active_requests: Arc<AtomicUsize>,
     pub draining: Arc<AtomicBool>,
     pub handoff_skip_save: Arc<AtomicBool>,
+    supervised: bool,
+    shutdown_grace_secs: u64,
     shutdown_tx: watch::Sender<Option<ShutdownMode>>,
 }
 
@@ -74,15 +76,37 @@ impl ControlHandles {
                 active_requests: Arc::new(AtomicUsize::new(0)),
                 draining: Arc::new(AtomicBool::new(false)),
                 handoff_skip_save: Arc::new(AtomicBool::new(false)),
+                supervised: false,
+                shutdown_grace_secs: 300,
                 shutdown_tx,
             },
             rx,
         )
     }
 
+    /// Records whether an external supervisor relaunches this process on restart
+    /// and the drain budget, both reported to control API clients.
+    pub fn with_lifecycle(mut self, supervised: bool, shutdown_grace_secs: u64) -> Self {
+        self.supervised = supervised;
+        self.shutdown_grace_secs = shutdown_grace_secs;
+        self
+    }
+
+    pub fn is_supervised(&self) -> bool {
+        self.supervised
+    }
+
+    pub fn shutdown_grace_secs(&self) -> u64 {
+        self.shutdown_grace_secs
+    }
+
     pub fn request_shutdown(&self, mode: ShutdownMode) {
         self.draining.store(true, Ordering::SeqCst);
-        if mode == ShutdownMode::Restart {
+        // A self-spawned replacement takes over the state file after handoff, so
+        // this process stops persisting. Under a supervisor the replacement only
+        // starts after this process exits, which keeps owning `accounts.json`
+        // throughout the drain and must keep saving.
+        if mode == ShutdownMode::Restart && !self.supervised {
             self.handoff_skip_save.store(true, Ordering::SeqCst);
         }
         let _ = self.shutdown_tx.send(Some(mode));
@@ -598,6 +622,8 @@ async fn handle_restart(State(state): State<AppState>) -> Result<impl IntoRespon
             "old_pid": std::process::id(),
             "draining": true,
             "draining_requests": state.control.active_count(),
+            "supervised": state.control.is_supervised(),
+            "grace_secs": state.control.shutdown_grace_secs(),
         })));
     }
     {
@@ -622,6 +648,8 @@ async fn handle_restart(State(state): State<AppState>) -> Result<impl IntoRespon
         "old_pid": old_pid,
         "draining": true,
         "draining_requests": draining_requests,
+        "supervised": state.control.is_supervised(),
+        "grace_secs": state.control.shutdown_grace_secs(),
     })))
 }
 
