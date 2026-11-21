@@ -11,7 +11,9 @@ use tokio::net::TcpListener;
 use tokio::sync::{Mutex, RwLock, watch};
 use tracing_subscriber::EnvFilter;
 
-use agy_proxy::config::{AutoRefreshAction, Cli, Command, RuntimeConfig, resolve_state_path};
+use agy_proxy::config::{
+    AutoRefreshAction, Cli, Command, RuntimeConfig, detect_process_supervisor, resolve_state_path,
+};
 use agy_proxy::detector::ContextWatermarkCache;
 use agy_proxy::error::ProxyError;
 use agy_proxy::oauth;
@@ -69,9 +71,11 @@ async fn run() -> Result<(), ProxyError> {
             network_retry_max_secs,
             network_retry_interval_ms,
             shutdown_grace_secs,
+            supervised,
             auto_refresh,
             auto_refresh_jitter_ms,
         } => {
+            let supervised = detect_process_supervisor(supervised);
             let mut store = AccountStore::load(state_path).await?;
             if let Some(enabled) = auto_refresh {
                 store.update_auto_refresh(Some(enabled), None, None, None)?;
@@ -102,11 +106,13 @@ async fn run() -> Result<(), ProxyError> {
                 upstream = %config.upstream_base,
                 accounts = count,
                 auto_refresh_5h = auto_refresh_enabled,
+                supervised,
                 state_path = %store.path().display(),
                 "starting agy-proxy (set CLOUD_CODE_URL=http://{listen})"
             );
 
             let (control, shutdown_rx) = ControlHandles::new();
+            let control = control.with_lifecycle(supervised, shutdown_grace_secs.max(1));
             let app_state = AppState {
                 store: Arc::new(RwLock::new(store)),
                 watermarks: Arc::new(RwLock::new(ContextWatermarkCache::new())),
@@ -435,8 +441,22 @@ async fn run() -> Result<(), ProxyError> {
                 .get("draining_requests")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
+            let grace_secs = ack.get("grace_secs").and_then(|v| v.as_u64()).unwrap_or(30);
+            let supervised = ack
+                .get("supervised")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
 
-            let deadline = Instant::now() + Duration::from_secs(6);
+            // An idle process relaunches quickly — 15s covers launchd's default 10s
+            // ThrottleInterval for jobs that ran under 10s. A draining process can
+            // hold the listener for its full shutdown grace before the replacement
+            // binds and answers `/_proxy/status`.
+            let readiness_budget = if draining_reqs == 0 {
+                Duration::from_secs(15)
+            } else {
+                Duration::from_secs(grace_secs.saturating_add(15))
+            };
+            let deadline = Instant::now() + readiness_budget;
             let mut new_pid = None;
             while Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -456,11 +476,12 @@ async fn run() -> Result<(), ProxyError> {
             }
             match new_pid {
                 Some(pid) => println!(
-                    "Restarted agy-proxy gracefully on {base} (old_pid={old_pid} -> new_pid={pid}, draining_old_requests={draining_reqs})"
+                    "Restarted agy-proxy gracefully on {base} (old_pid={old_pid} -> new_pid={pid}, draining_old_requests={draining_reqs}, supervised={supervised})"
                 ),
                 None => {
                     return Err(ProxyError::InvalidHttp(format!(
-                        "triggered restart on old_pid={old_pid}, but replacement did not answer on {status_url} within 6s"
+                        "triggered restart on old_pid={old_pid}, but replacement did not answer on {status_url} within {}s (supervised={supervised})",
+                        readiness_budget.as_secs()
                     )));
                 }
             }
@@ -1246,10 +1267,16 @@ async fn run_serve_with_graceful_shutdown(
         let _ = graceful_tx.send(());
 
         if mode == ShutdownMode::Restart {
-            // Yield slightly so Axum drops the listening TcpListener before child binds.
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            if let Err(err) = spawn_replacement_process(grace_timeout) {
-                tracing::error!(%err, "failed spawning replacement agy-proxy process");
+            if state_for_signal.control.is_supervised() {
+                tracing::info!(
+                    "supervised mode active; draining in-flight requests and exiting for supervisor relaunch"
+                );
+            } else {
+                // Yield slightly so Axum drops the listening TcpListener before child binds.
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                if let Err(err) = spawn_replacement_process(grace_timeout) {
+                    tracing::error!(%err, "failed spawning replacement agy-proxy process");
+                }
             }
         }
         mode
@@ -1279,7 +1306,10 @@ async fn run_serve_with_graceful_shutdown(
     }
 
     let mode = sig_handle.await.unwrap_or(ShutdownMode::Stop);
-    if mode == ShutdownMode::Stop {
+    // A supervised restart still owns the state file through the drain (the
+    // supervisor only launches the replacement after this process exits), so it
+    // persists every mutation observed while draining right before exiting 0.
+    if mode == ShutdownMode::Stop || state.control.is_supervised() {
         let store = state.store.read().await;
         let _ = store.save().await;
     }
@@ -1404,6 +1434,77 @@ async fn wait_for_shutdown_signal(rx: &mut watch::Receiver<Option<ShutdownMode>>
                     ShutdownMode::Stop
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use agy_proxy::config::detect_process_supervisor_from_env;
+
+    use super::*;
+
+    #[test]
+    fn detects_launchd_supervision_via_xpc_service_name() {
+        assert!(detect_process_supervisor_from_env(
+            None,
+            Some("com.lexo.agy-proxy"),
+            None
+        ));
+    }
+
+    #[test]
+    fn detects_systemd_supervision_via_invocation_id() {
+        assert!(detect_process_supervisor_from_env(None, None, Some("abc")));
+    }
+
+    #[test]
+    fn rejects_interactive_xpc_service_names() {
+        for name in ["0", "application.com.apple.Terminal", ""] {
+            assert!(!detect_process_supervisor_from_env(None, Some(name), None));
+        }
+        assert!(!detect_process_supervisor_from_env(None, None, None));
+    }
+
+    #[test]
+    fn explicit_supervised_flag_overrides_detection() {
+        assert!(detect_process_supervisor_from_env(
+            Some(true),
+            Some("0"),
+            None
+        ));
+        assert!(!detect_process_supervisor_from_env(
+            Some(false),
+            Some("com.lexo.agy-proxy"),
+            Some("abc")
+        ));
+    }
+
+    #[test]
+    fn supervised_restart_keeps_disk_saves() {
+        let (control, _rx) = ControlHandles::new();
+        let control = control.with_lifecycle(true, 300);
+        control.request_shutdown(ShutdownMode::Restart);
+        assert!(!control.skips_disk_save());
+        assert!(control.is_supervised());
+        assert_eq!(control.shutdown_grace_secs(), 300);
+    }
+
+    #[test]
+    fn standalone_restart_skips_disk_saves() {
+        let (control, _rx) = ControlHandles::new();
+        let control = control.with_lifecycle(false, 300);
+        control.request_shutdown(ShutdownMode::Restart);
+        assert!(control.skips_disk_save());
+    }
+
+    #[test]
+    fn stop_always_keeps_disk_saves() {
+        for supervised in [false, true] {
+            let (control, _rx) = ControlHandles::new();
+            let control = control.with_lifecycle(supervised, 300);
+            control.request_shutdown(ShutdownMode::Stop);
+            assert!(!control.skips_disk_save());
         }
     }
 }
