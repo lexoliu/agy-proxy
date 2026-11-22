@@ -87,7 +87,18 @@ impl Drop for LoopbackGuard {
     }
 }
 
-const DEFAULT_PROBE_MODEL: &str = "gemini-3.8-flash-medium";
+/// Primary probe model for paid tiers (`Pro`, `Ultra-Lite`, `Ultra`).
+pub const DEFAULT_PROBE_MODEL: &str = "gemini-4-neon-medium";
+/// Fallback probe model for tiers whose catalog excludes Neon (e.g. `Free`).
+const FALLBACK_PROBE_MODEL: &str = "gemini-3.8-flash-medium";
+/// Hard deadline on `agy -p /usage`: `30s` `--print-timeout` plus `15s` startup/OAuth slack.
+const USAGE_SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(45);
+/// Hard deadline on `agy -p` warmup: `60s` `--print-timeout` plus `30s` startup/OAuth slack.
+const WARMUP_SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(90);
+/// Hard deadline on `agy -p` health probes: `120s` `--print-timeout` plus `30s` startup/OAuth slack.
+const PROBE_SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(150);
+/// CLI HTTP client timeout for `/_proxy/accounts/{target}/test`: `150s` server probe bound plus `30s` headroom.
+pub const PROBE_HTTP_TIMEOUT: Duration = Duration::from_secs(180);
 const DEEP_PROBE_CONTEXT_BYTES: usize = 560_000;
 const DEEP_PROBE_MIN_PROMPT_TOKENS: u64 = 135_000;
 const WORLD_KNOWLEDGE_SCHEMA: &str = r#"{"type":"object","properties":{"known":{"type":"boolean"},"reactive_crate":{"type":"string"},"author_github":{"type":"string"},"tail_marker":{"type":"string"},"summary":{"type":"string"}},"required":["known","reactive_crate","author_github","tail_marker","summary"],"additionalProperties":false}"#;
@@ -274,21 +285,32 @@ async fn refresh_single_account_quota(
         .map_err(|e| format!("{email}: loopback bind failed: {e}"))?;
     let workdir = TempWorkdir::create("agy_usage").await;
 
-    let out = Command::new(&config.agy_bin)
-        .current_dir(&workdir.0)
-        .env("CLOUD_CODE_URL", format!("http://{addr}"))
-        .arg("--dangerously-skip-permissions")
-        .arg("--print-timeout")
-        .arg("30s")
-        .arg("-p")
-        .arg("/usage")
-        .kill_on_drop(true)
-        .output()
-        .await;
+    let out = tokio::time::timeout(
+        USAGE_SUBPROCESS_TIMEOUT,
+        Command::new(&config.agy_bin)
+            .current_dir(&workdir.0)
+            .env("CLOUD_CODE_URL", format!("http://{addr}"))
+            .arg("--dangerously-skip-permissions")
+            .arg("--print-timeout")
+            .arg("30s")
+            .arg("-p")
+            .arg("/usage")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
 
     loopback.shutdown().await;
 
-    let cmd_out = out.map_err(|e| format!("{email}: failed running agy -p /usage: {e}"))?;
+    let cmd_out = match out {
+        Ok(res) => res.map_err(|e| format!("{email}: failed running agy -p /usage: {e}"))?,
+        Err(_) => {
+            return Err(format!(
+                "{email}: agy -p /usage timed out after {}s",
+                USAGE_SUBPROCESS_TIMEOUT.as_secs()
+            ));
+        }
+    };
     let captured = telemetry.lock().await.quota_captured;
     if captured {
         return Ok(());
@@ -345,6 +367,27 @@ fn extract_verification_from_agy_output(stderr: &str, stdout: &str) -> Option<St
     None
 }
 
+async fn select_probe_model(
+    store: &RwLock<AccountStore>,
+    email: &str,
+    model_override: Option<&str>,
+) -> String {
+    if let Some(m) = model_override {
+        return m.to_owned();
+    }
+    let s = store.read().await;
+    if let Some(acc) = s
+        .accounts()
+        .iter()
+        .find(|a| a.email.eq_ignore_ascii_case(email))
+        && !acc.supports_model(DEFAULT_PROBE_MODEL)
+        && acc.supports_model(FALLBACK_PROBE_MODEL)
+    {
+        return FALLBACK_PROBE_MODEL.to_owned();
+    }
+    DEFAULT_PROBE_MODEL.to_owned()
+}
+
 /// Runs a genuine `agy -p` probe pinned strictly to `target` through a one-shot
 /// loopback passthrough listener, verifying auth, schema-adherent structured
 /// output, and long-context retention (via injected `contents` history + end
@@ -359,14 +402,93 @@ pub async fn probe_and_update_account(
     quick: bool,
     allow_disk_save: bool,
 ) -> Result<AccountProbeReport, ProxyError> {
-    let started = Instant::now();
+    probe_and_update_account_with_timeout(
+        store,
+        http,
+        config,
+        target,
+        model_override,
+        quick,
+        allow_disk_save,
+        PROBE_SUBPROCESS_TIMEOUT,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn probe_and_update_account_with_timeout(
+    store: Arc<RwLock<AccountStore>>,
+    http: reqwest::Client,
+    config: &RuntimeConfig,
+    target: &str,
+    model_override: Option<&str>,
+    quick: bool,
+    allow_disk_save: bool,
+    subprocess_timeout: Duration,
+) -> Result<AccountProbeReport, ProxyError> {
     let snap = {
         let s = store.read().await;
         s.snapshot_for_target(target)?
     };
-    let model = model_override
-        .map(str::to_owned)
-        .unwrap_or_else(|| DEFAULT_PROBE_MODEL.to_owned());
+    let model = select_probe_model(&store, &snap.email, model_override).await;
+    let first = run_single_probe(
+        Arc::clone(&store),
+        http.clone(),
+        config,
+        &snap,
+        &model,
+        quick,
+        allow_disk_save,
+        subprocess_timeout,
+    )
+    .await?;
+
+    if model_override.is_none()
+        && model == DEFAULT_PROBE_MODEL
+        && first.verdict == ProbeVerdict::UpstreamError
+    {
+        let should_fallback = {
+            let s = store.read().await;
+            s.accounts()
+                .iter()
+                .find(|a| a.email.eq_ignore_ascii_case(&snap.email))
+                .is_some_and(|acc| {
+                    !acc.supports_model(DEFAULT_PROBE_MODEL)
+                        && acc.supports_model(FALLBACK_PROBE_MODEL)
+                })
+        };
+        if should_fallback {
+            return run_single_probe(
+                store,
+                http,
+                config,
+                &snap,
+                FALLBACK_PROBE_MODEL,
+                quick,
+                allow_disk_save,
+                subprocess_timeout,
+            )
+            .await;
+        }
+    }
+
+    Ok(first)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_single_probe(
+    store: Arc<RwLock<AccountStore>>,
+    http: reqwest::Client,
+    config: &RuntimeConfig,
+    snap: &AccountSnapshot,
+    model: &str,
+    quick: bool,
+    allow_disk_save: bool,
+    subprocess_timeout: Duration,
+) -> Result<AccountProbeReport, ProxyError> {
+    let started = Instant::now();
+    let model = model.to_owned();
+    let snap = snap.clone();
 
     let telemetry = Arc::new(Mutex::new(PinnedTelemetry::default()));
     let pinned_state = PinnedProbeState {
@@ -393,28 +515,30 @@ pub async fn probe_and_update_account(
     let prompt = build_short_probe_prompt(tail_nonce);
     let proxy_url = format!("http://{addr}");
 
-    let out = Command::new(&config.agy_bin)
-        .current_dir(&workdir.0)
-        .env("CLOUD_CODE_URL", &proxy_url)
-        .arg("--dangerously-skip-permissions")
-        .arg("--disable-slash-commands")
-        .arg("--model")
-        .arg(&model)
-        .arg("--output-format")
-        .arg("json")
-        .arg("--json-schema")
-        .arg(WORLD_KNOWLEDGE_SCHEMA)
-        .arg("--print-timeout")
-        .arg("120s")
-        .arg("-p")
-        .arg(&prompt)
-        .kill_on_drop(true)
-        .output()
-        .await;
+    let out = tokio::time::timeout(
+        subprocess_timeout,
+        Command::new(&config.agy_bin)
+            .current_dir(&workdir.0)
+            .env("CLOUD_CODE_URL", &proxy_url)
+            .arg("--dangerously-skip-permissions")
+            .arg("--disable-slash-commands")
+            .arg("--model")
+            .arg(&model)
+            .arg("--output-format")
+            .arg("json")
+            .arg("--json-schema")
+            .arg(WORLD_KNOWLEDGE_SCHEMA)
+            .arg("--print-timeout")
+            .arg("120s")
+            .arg("-p")
+            .arg(&prompt)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
 
     loopback.shutdown().await;
 
-    let cmd_out = out?;
     let mode = if quick {
         "agy_print_quick".to_owned()
     } else {
@@ -422,6 +546,37 @@ pub async fn probe_and_update_account(
     };
     let tele = telemetry.lock().await.clone_summary();
     let now = now_unix();
+
+    let cmd_out = match out {
+        Ok(res) => res?,
+        Err(_) => {
+            let s = store.read().await;
+            let status_after = status_of(&s, &snap.email, now);
+            let limit_desc = if subprocess_timeout.as_secs() > 0 {
+                format!("{}s", subprocess_timeout.as_secs())
+            } else {
+                format!("{}ms", subprocess_timeout.as_millis())
+            };
+            return Ok(AccountProbeReport {
+                email: snap.email,
+                model,
+                healthy: false,
+                verdict: ProbeVerdict::UpstreamError,
+                detail: format!("agy -p probe timed out after {limit_desc}"),
+                status_after,
+                mode,
+                observed_prompt_tokens: tele.observed_prompt_tokens,
+                cached_tokens: tele.cached_tokens,
+                expected_min_prompt_tokens: tele.expected_min_prompt_tokens,
+                world_knowledge_known: None,
+                reactive_crate: None,
+                author_github: None,
+                tail_marker_matched: None,
+                world_knowledge_summary: None,
+                latency_ms: started.elapsed().as_millis() as u64,
+            });
+        }
+    };
 
     if let Some(ban_reason) = tele.banned_reason {
         let mut s = store.write().await;
@@ -907,32 +1062,49 @@ pub async fn warmup_account_five_hour_window(
 
     let workdir = TempWorkdir::create("agy_warmup").await;
 
-    let out = Command::new(&config.agy_bin)
-        .current_dir(&workdir.0)
-        .env("CLOUD_CODE_URL", format!("http://{addr}"))
-        .arg("--dangerously-skip-permissions")
-        .arg("--disable-slash-commands")
-        .arg("--model")
-        .arg(model)
-        .arg("--print-timeout")
-        .arg("60s")
-        .arg("-p")
-        .arg("Reply with OK.")
-        .kill_on_drop(true)
-        .output()
-        .await;
+    let out = tokio::time::timeout(
+        WARMUP_SUBPROCESS_TIMEOUT,
+        Command::new(&config.agy_bin)
+            .current_dir(&workdir.0)
+            .env("CLOUD_CODE_URL", format!("http://{addr}"))
+            .arg("--dangerously-skip-permissions")
+            .arg("--disable-slash-commands")
+            .arg("--model")
+            .arg(model)
+            .arg("--print-timeout")
+            .arg("60s")
+            .arg("-p")
+            .arg("Reply with OK.")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
 
     loopback.shutdown().await;
 
     let cmd_out = match out {
-        Ok(o) => o,
-        Err(err) => {
+        Ok(Ok(o)) => o,
+        Ok(Err(err)) => {
             return AccountWarmupReport {
                 email: email.to_owned(),
                 group: group.to_owned(),
                 model: model.to_owned(),
                 verdict: WarmupVerdict::UpstreamError,
                 detail: format!("failed running agy warmup: {err}"),
+                reset_at_unix: None,
+                latency_ms: started.elapsed().as_millis() as u64,
+            };
+        }
+        Err(_) => {
+            return AccountWarmupReport {
+                email: email.to_owned(),
+                group: group.to_owned(),
+                model: model.to_owned(),
+                verdict: WarmupVerdict::UpstreamError,
+                detail: format!(
+                    "agy warmup timed out after {}s",
+                    WARMUP_SUBPROCESS_TIMEOUT.as_secs()
+                ),
                 reset_at_unix: None,
                 latency_ms: started.elapsed().as_millis() as u64,
             };
@@ -1702,5 +1874,87 @@ mod tests {
         };
         // Dropping the guard (as when a probe future is cancelled) removes the dir.
         assert!(!dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hung_probe_subprocess_returns_structured_timeout_report() {
+        use std::collections::BTreeMap;
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::config::GOOGLE_TOKEN_URL;
+        use crate::store::{AccountRecord, UsageTotals};
+
+        let script = std::env::temp_dir().join(format!("hung_agy_{}.sh", uuid::Uuid::new_v4()));
+        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let state_path =
+            std::env::temp_dir().join(format!("probe_timeout_{}.json", uuid::Uuid::new_v4()));
+        let rec = AccountRecord {
+            email: "slow@gmail.com".to_owned(),
+            label: None,
+            refresh_token: "rt".to_owned(),
+            access_token: "tok".to_owned(),
+            expires_at_unix: u64::MAX,
+            project_id: "proj".to_owned(),
+            disabled_until_unix: None,
+            disabled_kind: None,
+            disabled_reason: None,
+            pending_recovery_test: false,
+            global_cooldown: None,
+            group_cooldowns: BTreeMap::new(),
+            model_cooldowns: BTreeMap::new(),
+            usage: UsageTotals::default(),
+            quota_buckets: Vec::new(),
+            available_models: None,
+            catalog_response: None,
+            unsupported_models: std::collections::BTreeSet::new(),
+            account_tier: None,
+            five_hour_window_until: BTreeMap::new(),
+        };
+        let store = Arc::new(RwLock::new(AccountStore::new(state_path, vec![rec])));
+        let cfg = RuntimeConfig {
+            upstream_base: "http://127.0.0.1:9".to_owned(),
+            oauth_token_url: GOOGLE_TOKEN_URL.to_owned(),
+            agy_bin: script.to_string_lossy().into_owned(),
+            context_loss_cooldown: Duration::from_secs(21_600),
+            default_quota_cooldown: Duration::from_secs(60),
+            context_guard_min_history_bytes: 1_000,
+            same_account_429_retries: 1,
+            same_account_429_backoff: Duration::from_millis(10),
+            failover_jitter: Duration::from_millis(5),
+            auto_refresh_jitter: Duration::from_millis(5),
+            network_retry_max: Duration::from_secs(1),
+            network_retry_interval: Duration::from_millis(20),
+            oauth_client_id: "cid".to_owned(),
+            oauth_client_secret: "csec".to_owned(),
+        };
+
+        let report = probe_and_update_account_with_timeout(
+            Arc::clone(&store),
+            reqwest::Client::new(),
+            &cfg,
+            "slow@gmail.com",
+            None,
+            true,
+            false,
+            Duration::from_millis(80),
+        )
+        .await
+        .unwrap();
+
+        assert!(!report.healthy);
+        assert_eq!(report.model, DEFAULT_PROBE_MODEL);
+        assert_eq!(report.verdict, ProbeVerdict::UpstreamError);
+        assert!(
+            report.detail.contains("timed out after 80ms"),
+            "unexpected detail: {}",
+            report.detail
+        );
+        let s = store.read().await;
+        assert!(s.accounts()[0].disabled_kind.is_none());
+
+        let _ = std::fs::remove_file(&script);
     }
 }

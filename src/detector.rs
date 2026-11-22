@@ -438,7 +438,8 @@ pub fn evaluate_chunk_json(
     profile: Option<&ContextProfile>,
     default_quota_cooldown: Duration,
 ) -> StreamVerdict {
-    if let Some(err) = chunk.get("error") {
+    let response = chunk.get("response").unwrap_or(chunk);
+    if let Some(err) = chunk.get("error").or_else(|| response.get("error")) {
         if is_quota_or_capacity_error(StatusCode::OK, err) {
             let cooldown =
                 extract_retry_delay_from_json(err, now_unix()).unwrap_or(default_quota_cooldown);
@@ -467,8 +468,7 @@ pub fn evaluate_chunk_json(
         return StreamVerdict::Healthy;
     }
 
-    let response = chunk.get("response").unwrap_or(chunk);
-    if let Some(prompt_tokens) = extract_prompt_tokens(response) {
+    if let Some(prompt_tokens) = extract_prompt_tokens(chunk) {
         if prompt_tokens < prof.expected_min_prompt_tokens {
             let hwm_tag = prof
                 .regression_baseline_tokens
@@ -490,13 +490,6 @@ pub fn evaluate_chunk_json(
         return StreamVerdict::Healthy;
     }
 
-    // Safety/policy-blocked responses (promptFeedback.blockReason or a blocked
-    // finishReason) arrive without usageMetadata yet prove upstream processed the
-    // request; they are relayed without accusing the account of context loss.
-    if response_is_blocked(response) {
-        return StreamVerdict::Healthy;
-    }
-
     if response_contains_context_loss_phrase(response) {
         return StreamVerdict::ContextLoss {
             observed_prompt_tokens: 0,
@@ -504,6 +497,13 @@ pub fn evaluate_chunk_json(
             detail: "matched server-restart/fresh-session response pattern without usageMetadata"
                 .to_owned(),
         };
+    }
+
+    // Safety/policy-blocked and other non-normal finish reasons arrive without
+    // usageMetadata yet prove upstream processed the request; they are relayed
+    // without accusing the account of context loss.
+    if response_has_non_normal_stop(response) {
+        return StreamVerdict::Healthy;
     }
 
     StreamVerdict::NeedMore
@@ -527,20 +527,7 @@ pub fn finalize_eof_verdict(
             detail: "matched fresh-session phrase at EOF with missing usageMetadata".to_owned(),
         };
     }
-    if collected_text.trim().is_empty() {
-        // An empty/aborted stream (in-band error frame, safety block, transport cut)
-        // carried no completion text; every genuine completion emits usageMetadata
-        // mid-stream, so a silent EOF here is not a fresh-session hallucination.
-        return StreamVerdict::Healthy;
-    }
-    StreamVerdict::ContextLoss {
-        observed_prompt_tokens: 0,
-        expected_min_prompt_tokens: prof.expected_min_prompt_tokens,
-        detail: format!(
-            "stream finished without usageMetadata on guarded history (turns={}, history_bytes={})",
-            prof.contents_turns, prof.history_text_bytes
-        ),
-    }
+    StreamVerdict::Healthy
 }
 
 /// Extracts candidate text parts from a Gemini response JSON object for heuristic fallback.
@@ -570,21 +557,10 @@ pub fn extract_candidate_text(chunk: &Value) -> String {
     out
 }
 
-/// Upstream candidate finish reasons indicating a block/policy stop rather than a
-/// normal completion; such responses arrive without `usageMetadata` and are relayed as-is.
-const BLOCKED_FINISH_REASONS: &[&str] = &[
-    "SAFETY",
-    "PROHIBITED_CONTENT",
-    "BLOCKLIST",
-    "SPII",
-    "RECITATION",
-    "IMAGE_SAFETY",
-    "MALFORMED_FUNCTION_CALL",
-];
-
 /// Returns true when the response carries `promptFeedback.blockReason` or any candidate
-/// whose `finishReason` names a block/policy stop.
-fn response_is_blocked(response: &Value) -> bool {
+/// whose `finishReason` is a non-normal stop (anything other than `STOP` or `MAX_TOKENS`);
+/// such responses commonly omit `usageMetadata` and are relayed as-is.
+fn response_has_non_normal_stop(response: &Value) -> bool {
     if response
         .get("promptFeedback")
         .and_then(|pf| pf.get("blockReason"))
@@ -598,8 +574,9 @@ fn response_is_blocked(response: &Value) -> bool {
         .is_some_and(|candidates| {
             candidates.iter().any(|c| {
                 c.get("finishReason")
-                    .and_then(|f| f.as_str())
-                    .is_some_and(|f| BLOCKED_FINISH_REASONS.contains(&f))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_some_and(|f| !f.is_empty() && !matches!(f, "STOP" | "MAX_TOKENS"))
             })
         })
 }
@@ -627,8 +604,15 @@ fn contains_context_loss_phrase(text: &str) -> bool {
     PATTERNS.iter().any(|p| lower.contains(p))
 }
 
-fn extract_prompt_tokens(response: &Value) -> Option<u64> {
-    let um = response.get("usageMetadata")?;
+fn usage_metadata_of(chunk: &Value) -> Option<&Value> {
+    chunk
+        .get("response")
+        .and_then(|r| r.get("usageMetadata"))
+        .or_else(|| chunk.get("usageMetadata"))
+}
+
+fn extract_prompt_tokens(chunk: &Value) -> Option<u64> {
+    let um = usage_metadata_of(chunk)?;
     let prompt = um
         .get("promptTokenCount")
         .and_then(|v| v.as_u64())
@@ -649,7 +633,14 @@ fn extract_prompt_tokens(response: &Value) -> Option<u64> {
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
     let derived = total.saturating_sub(cands + thoughts);
-    (derived > 0).then_some(derived)
+    if derived > 0 {
+        return Some(derived);
+    }
+    let cached = um
+        .get("cachedContentTokenCount")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    (cached > 0).then_some(cached)
 }
 
 /// Extracts the first `https://` URL token from CLI or upstream error text.
@@ -983,9 +974,8 @@ fn extract_retry_delay_from_json(err: &Value, now: u64) -> Option<Duration> {
 
 /// Extracts `UsageDelta` from a response or SSE chunk JSON object.
 pub fn extract_usage_delta(chunk: &Value) -> Option<UsageDelta> {
-    let response = chunk.get("response").unwrap_or(chunk);
-    let um = response.get("usageMetadata")?;
-    let prompt_tokens = extract_prompt_tokens(response).unwrap_or(0);
+    let um = usage_metadata_of(chunk)?;
+    let prompt_tokens = extract_prompt_tokens(chunk).unwrap_or(0);
     let cached_tokens = um
         .get("cachedContentTokenCount")
         .and_then(|v| v.as_u64())
@@ -1615,11 +1605,12 @@ mod tests {
     fn guarded_stream_treats_non_quota_errors_and_blocks_as_healthy() {
         let prof = guarded_profile();
 
-        // Non-quota in-band error frames are relayed, never classified as context loss.
+        // Non-quota in-band error frames (root or nested under `response`) are relayed.
         for err in [
             json!({"error": {"code": 400, "status": "INVALID_ARGUMENT", "message": "bad request"}}),
             json!({"error": {"code": 500, "status": "INTERNAL", "message": "internal boom"}}),
             json!({"error": {"code": 400, "status": "CORTEX_STEP_TYPE_UNSPECIFIED", "message": "unknown step"}}),
+            json!({"response": {"error": {"code": 500, "status": "INTERNAL", "message": "nested boom"}}}),
         ] {
             assert_eq!(
                 evaluate_chunk_json(&err, Some(&prof), Duration::from_secs(60)),
@@ -1627,20 +1618,45 @@ mod tests {
             );
         }
 
-        // Quota error frames still classify as in-band quota errors.
-        let quota =
-            json!({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "slow down"}});
+        // Quota error frames (root or nested under `response`) classify as in-band quota errors.
+        for quota in [
+            json!({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "slow down"}}),
+            json!({"response": {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "slow down"}}}),
+        ] {
+            assert!(matches!(
+                evaluate_chunk_json(&quota, Some(&prof), Duration::from_secs(60)),
+                StreamVerdict::InBandQuotaError { .. }
+            ));
+        }
+
+        // Root-level usageMetadata alongside `response` is honored identically to nested usageMetadata.
+        let root_um_ok = json!({
+            "response": {"candidates": [{"content": {"parts": [{"text": "ok"}]}}]},
+            "usageMetadata": {"promptTokenCount": 59_716}
+        });
+        assert_eq!(
+            evaluate_chunk_json(&root_um_ok, Some(&prof), Duration::from_secs(60)),
+            StreamVerdict::Healthy
+        );
+        let root_um_low = json!({
+            "response": {"candidates": [{"content": {"parts": [{"text": "ok"}]}}]},
+            "usageMetadata": {"promptTokenCount": 4_000}
+        });
         assert!(matches!(
-            evaluate_chunk_json(&quota, Some(&prof), Duration::from_secs(60)),
-            StreamVerdict::InBandQuotaError { .. }
+            evaluate_chunk_json(&root_um_low, Some(&prof), Duration::from_secs(60)),
+            StreamVerdict::ContextLoss { .. }
         ));
 
-        // Safety/policy-blocked responses without usageMetadata are healthy relays.
+        // Any non-normal finishReason or promptFeedback.blockReason without usageMetadata relays cleanly.
         for blocked in [
             json!({"response": {"candidates": [{"finishReason": "SAFETY"}]}}),
             json!({"response": {"candidates": [{"finishReason": "PROHIBITED_CONTENT"}]}}),
             json!({"response": {"candidates": [{"finishReason": "RECITATION"}]}}),
             json!({"response": {"candidates": [{"finishReason": "MALFORMED_FUNCTION_CALL"}]}}),
+            json!({"response": {"candidates": [{"finishReason": "OTHER"}]}}),
+            json!({"response": {"candidates": [{"finishReason": "UNEXPECTED_TOOL_CALL"}]}}),
+            json!({"response": {"candidates": [{"finishReason": "TOO_MANY_TOOL_CALLS"}]}}),
+            json!({"response": {"candidates": [{"finishReason": "FINISH_REASON_UNSPECIFIED"}]}}),
             json!({"response": {"promptFeedback": {"blockReason": "SAFETY"}}}),
             json!({"promptFeedback": {"blockReason": "PROHIBITED_CONTENT"}}),
         ] {
@@ -1650,27 +1666,34 @@ mod tests {
             );
         }
 
-        // Normal finish reasons still wait for more signal.
-        let normal = json!({"response": {"candidates": [{"finishReason": "STOP"}]}});
-        assert_eq!(
-            evaluate_chunk_json(&normal, Some(&prof), Duration::from_secs(60)),
-            StreamVerdict::NeedMore
-        );
+        // Normal finish reasons still wait for trailing usageMetadata before EOF.
+        for normal in [
+            json!({"response": {"candidates": [{"finishReason": "STOP"}]}}),
+            json!({"response": {"candidates": [{"finishReason": "MAX_TOKENS"}]}}),
+        ] {
+            assert_eq!(
+                evaluate_chunk_json(&normal, Some(&prof), Duration::from_secs(60)),
+                StreamVerdict::NeedMore
+            );
+        }
     }
 
     #[test]
-    fn eof_verdict_still_catches_loss_but_not_empty_streams() {
+    fn eof_verdict_requires_fresh_session_phrase_when_usage_metadata_is_absent() {
         let prof = guarded_profile();
 
-        // Empty/aborted EOF without usageMetadata is not a fresh-session hallucination.
-        assert_eq!(
-            finalize_eof_verdict(Some(&prof), ""),
-            StreamVerdict::Healthy
-        );
-        assert_eq!(
-            finalize_eof_verdict(Some(&prof), "   \n "),
-            StreamVerdict::Healthy
-        );
+        // Empty, truncated, or normal responses without usageMetadata must not ban healthy accounts.
+        for benign in [
+            "",
+            "   \n ",
+            "here is a complete answer",
+            "Let me inspect src/main.rs",
+        ] {
+            assert_eq!(
+                finalize_eof_verdict(Some(&prof), benign),
+                StreamVerdict::Healthy
+            );
+        }
 
         // Fresh-session phrases still flag context loss.
         assert!(matches!(
@@ -1679,12 +1702,6 @@ mod tests {
         ));
         assert!(matches!(
             finalize_eof_verdict(Some(&prof), "这是我们当前对话的起始"),
-            StreamVerdict::ContextLoss { .. }
-        ));
-
-        // A whole non-empty text response with zero usageMetadata still flags loss.
-        assert!(matches!(
-            finalize_eof_verdict(Some(&prof), "here is a complete answer"),
             StreamVerdict::ContextLoss { .. }
         ));
 

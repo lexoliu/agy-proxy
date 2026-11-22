@@ -214,7 +214,7 @@ pub enum Command {
         /// Account email, label, or 0-based index.
         target: String,
 
-        /// Model to probe with (defaults to `gemini-3.8-flash-medium`).
+        /// Model to probe with (defaults to `gemini-4-neon-medium`, or `gemini-3.8-flash-medium` on tiers without Neon).
         #[arg(long)]
         model: Option<String>,
 
