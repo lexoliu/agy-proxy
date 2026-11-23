@@ -2870,3 +2870,261 @@ async fn token_refresh_survives_unwritable_state_path_without_cooling_account() 
     oauth_handle.abort();
     let _ = std::fs::remove_file(&blocker);
 }
+
+#[tokio::test]
+async fn guarded_sse_without_usage_metadata_relays_cleanly_while_phrase_still_fails_over() {
+    let tmp = std::env::temp_dir().join(format!("agy_proxy_test_{}.json", uuid::Uuid::new_v4()));
+    let turn = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let turn_cb = Arc::clone(&turn);
+
+    let (upstream_url, _log, up_handle) = start_mock_upstream(move |call| {
+        let turn = Arc::clone(&turn_cb);
+        async move {
+            let n = turn.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match (n, call.auth.as_deref()) {
+                // 1st request: Account A finishes a guarded stream without usageMetadata
+                // (e.g. truncated/omitted telemetry) and with normal text -> must relay cleanly!
+                (0, Some("Bearer tok-a")) => make_sse_response(&[
+                    json!({"response": {"candidates": [{"content": {"parts": [{"text": "Normal Argon response without usageMetadata"}]}}]}}),
+                ]),
+                // 2nd request: Account A emits a fresh-session hallucination without usageMetadata
+                // -> must disable Account A and fail over to Account B!
+                (1, Some("Bearer tok-a")) => make_sse_response(&[
+                    json!({"response": {"candidates": [{"content": {"parts": [{"text": "这是我们当前对话的起始，请问有什么可以帮您"}]}}]}}),
+                ]),
+                (_, Some("Bearer tok-b")) => make_sse_response(&[json!({
+                    "response": {
+                        "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "Recovered on B"}]}}],
+                        "usageMetadata": {"promptTokenCount": 45_000, "totalTokenCount": 45_020}
+                    }
+                })]),
+                _ => panic!("unexpected upstream call #{n} auth={:?}", call.auth),
+            }
+        }
+    })
+    .await;
+
+    let (proxy_url, store, proxy_handle) = start_proxy(
+        upstream_url,
+        vec![
+            make_account("a@gmail.com", "tok-a", "proj-a"),
+            make_account("b@gmail.com", "tok-b", "proj-b"),
+        ],
+        tmp.clone(),
+    )
+    .await;
+
+    let raw_req = large_history_body("proj-a");
+    let client = reqwest::Client::new();
+
+    let r1 = client
+        .post(format!(
+            "{proxy_url}/v1internal:streamGenerateContent?alt=sse"
+        ))
+        .header("content-type", "application/json")
+        .body(raw_req.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    let body1 = r1.text().await.unwrap();
+    assert!(body1.contains("Normal Argon response without usageMetadata"));
+    {
+        let st = store.read().await;
+        assert_eq!(st.accounts()[0].disabled_kind, None);
+    }
+
+    let r2 = client
+        .post(format!(
+            "{proxy_url}/v1internal:streamGenerateContent?alt=sse"
+        ))
+        .header("content-type", "application/json")
+        .body(raw_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    let body2 = r2.text().await.unwrap();
+    assert!(body2.contains("Recovered on B"));
+    {
+        let st = store.read().await;
+        assert_eq!(
+            st.accounts()[0].disabled_kind,
+            Some(DisableKind::ContextLoss)
+        );
+    }
+
+    proxy_handle.abort();
+    up_handle.abort();
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_endpoint_defaults_to_neon_and_falls_back_on_tiers_without_neon() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = std::env::temp_dir().join(format!("agy_proxy_test_{}.json", uuid::Uuid::new_v4()));
+    let mock_agy = std::env::temp_dir().join(format!("mock_agy_neon_{}.py", uuid::Uuid::new_v4()));
+    std::fs::write(
+        &mock_agy,
+        r#"#!/usr/bin/env python3
+import json, os, sys, urllib.request, urllib.error
+args = sys.argv[1:]
+model = args[args.index("--model") + 1]
+prompt = args[args.index("-p") + 1]
+url = os.environ["CLOUD_CODE_URL"].rstrip("/") + "/v1internal:streamGenerateContent?alt=sse"
+payload = json.dumps({
+    "project": "proj-a",
+    "model": model,
+    "request": {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
+}).encode()
+req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json", "User-Agent": "mock-agy/1.0"})
+try:
+    with urllib.request.urlopen(req, timeout=10) as r:
+        raw = r.read().decode()
+except urllib.error.HTTPError as e:
+    sys.stderr.write(e.read().decode())
+    sys.exit(1)
+text = ""
+for line in raw.splitlines():
+    if line.startswith("data:"):
+        obj = json.loads(line[5:].strip())
+        for c in obj.get("response", {}).get("candidates", []):
+            for p in c.get("content", {}).get("parts", []):
+                text += p.get("text", "")
+print(json.dumps({"result": text}))
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (upstream_url, _log, up_handle) = start_mock_upstream(|call| async move {
+        let parsed: Value = serde_json::from_slice(&call.body).unwrap_or_default();
+        let model = parsed.get("model").and_then(Value::as_str).unwrap_or_default();
+        if call.auth.as_deref() == Some("Bearer tok-free-uncataloged")
+            && model == "gemini-4-neon-medium"
+        {
+            let err = json!({
+                "error": {
+                    "code": 404,
+                    "message": "Requested entity was not found: models/gemini-4-neon-medium",
+                    "status": "NOT_FOUND"
+                }
+            });
+            let mut resp = Response::new(Body::from(err.to_string()));
+            *resp.status_mut() = StatusCode::NOT_FOUND;
+            return resp;
+        }
+
+        let body_text = std::str::from_utf8(&call.body).unwrap_or_default();
+        let tail_nonce = body_text
+            .split("TAIL_CHECK:")
+            .nth(1)
+            .map(|s| {
+                s.chars()
+                    .take_while(|c| c.is_ascii_alphanumeric())
+                    .collect::<String>()
+            })
+            .unwrap_or_default();
+        let ans = json!({
+            "known": true,
+            "reactive_crate": "nami",
+            "author_github": "lexoliu",
+            "tail_marker": tail_nonce,
+            "summary": "WaterUI"
+        })
+        .to_string();
+        make_sse_response(&[json!({
+            "response": {
+                "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": ans}]}}],
+                "usageMetadata": {"promptTokenCount": 180_000, "candidatesTokenCount": 20, "totalTokenCount": 180_020}
+            }
+        })])
+    })
+    .await;
+
+    let mut paid = make_account("ultra@gmail.com", "tok-ultra", "proj-a");
+    paid.available_models = Some(
+        ["gemini-4-neon-medium", "gemini-3.8-flash-medium"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+    );
+    let mut free_cataloged = make_account("free@gmail.com", "tok-free", "proj-a");
+    free_cataloged.available_models = Some(
+        ["gemini-3.8-flash-medium"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+    );
+    let free_uncataloged = make_account("free-new@gmail.com", "tok-free-uncataloged", "proj-a");
+
+    let store = Arc::new(RwLock::new(AccountStore::new(
+        tmp.clone(),
+        vec![paid, free_cataloged, free_uncataloged],
+    )));
+    let state = test_app_state(
+        upstream_url,
+        mock_agy.to_string_lossy().into_owned(),
+        Arc::clone(&store),
+        ControlHandles::default(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let proxy_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(state)).await;
+    });
+
+    let client = reqwest::Client::new();
+
+    // Paid account probes with `gemini-4-neon-medium` by default.
+    let r_paid: Value = client
+        .post(format!(
+            "http://{addr}/_proxy/accounts/ultra%40gmail.com/test"
+        ))
+        .json(&json!({"quick": true}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_paid["healthy"], true);
+    assert_eq!(r_paid["model"], "gemini-4-neon-medium");
+
+    // Free account with captured catalog skips Neon and probes directly with `gemini-3.8-flash-medium`.
+    let r_free: Value = client
+        .post(format!(
+            "http://{addr}/_proxy/accounts/free%40gmail.com/test"
+        ))
+        .json(&json!({"quick": true}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_free["healthy"], true);
+    assert_eq!(r_free["model"], "gemini-3.8-flash-medium");
+
+    // Uncataloged Free account hits 404 on Neon, marks Neon unsupported, and succeeds on fallback.
+    let r_uncat: Value = client
+        .post(format!(
+            "http://{addr}/_proxy/accounts/free-new%40gmail.com/test"
+        ))
+        .json(&json!({"quick": true}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_uncat["healthy"], true);
+    assert_eq!(r_uncat["model"], "gemini-3.8-flash-medium");
+
+    proxy_handle.abort();
+    up_handle.abort();
+    let _ = std::fs::remove_file(&mock_agy);
+    let _ = std::fs::remove_file(&tmp);
+}

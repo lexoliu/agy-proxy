@@ -19,7 +19,8 @@ use agy_proxy::detector::ContextWatermarkCache;
 use agy_proxy::error::ProxyError;
 use agy_proxy::oauth;
 use agy_proxy::probe::{
-    AccountProbeReport, AccountWarmupReport, probe_and_update_account, refresh_all_quotas_via_agy,
+    AccountProbeReport, AccountWarmupReport, PROBE_HTTP_TIMEOUT, probe_and_update_account,
+    refresh_all_quotas_via_agy,
 };
 use agy_proxy::proxy::{
     AppState, ControlHandles, ShutdownMode, build_router, run_auto_refresh_sweep,
@@ -459,9 +460,7 @@ async fn run() -> Result<(), ProxyError> {
             );
             let payload = serde_json::json!({ "model": model, "quick": quick });
             let live_report: Option<AccountProbeReport> = match send_live_control_json(
-                http.post(&url)
-                    .json(&payload)
-                    .timeout(Duration::from_secs(120)),
+                http.post(&url).json(&payload).timeout(PROBE_HTTP_TIMEOUT),
             )
             .await?
             {
