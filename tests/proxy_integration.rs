@@ -3128,3 +3128,72 @@ print(json.dumps({"result": text}))
     let _ = std::fs::remove_file(&mock_agy);
     let _ = std::fs::remove_file(&tmp);
 }
+
+#[tokio::test]
+async fn post_header_body_drop_respects_non_sse_retry_cap_instead_of_looping() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let tmp = std::env::temp_dir().join(format!("agy_proxy_test_{}.json", uuid::Uuid::new_v4()));
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_cb = Arc::clone(&hits);
+
+    let up_handle = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = up_listener.accept().await {
+            hits_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            // Send HTTP 200 headers promising 200 bytes, then drop after 4 bytes so
+            // `upstream_req.send()` succeeds while `resp.bytes().await` fails.
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 200\r\n\r\nhalf",
+                )
+                .await;
+            drop(sock);
+        }
+    });
+
+    let store = Arc::new(RwLock::new(AccountStore::new(
+        tmp.clone(),
+        vec![make_account("a@gmail.com", "tok-a", "proj-a")],
+    )));
+    let mut state = test_app_state(
+        format!("http://{up_addr}"),
+        "agy".to_owned(),
+        Arc::clone(&store),
+        ControlHandles::default(),
+    );
+    state.config.network_retry_interval = Duration::from_millis(20);
+    state.config.network_retry_max = Duration::from_secs(5);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let proxy_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(state)).await;
+    });
+
+    let resp = tokio::time::timeout(
+        Duration::from_secs(2),
+        reqwest::Client::new()
+            .post(format!("http://{addr}/v1internal:loadCodeAssist"))
+            .header("content-type", "application/json")
+            .body("{}")
+            .send(),
+    )
+    .await
+    .expect("non-SSE request must not loop infinitely on post-header body drops")
+    .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "expected initial attempt + 1 quick retry for non-SSE body drop"
+    );
+
+    proxy_handle.abort();
+    up_handle.abort();
+    let _ = std::fs::remove_file(&tmp);
+}

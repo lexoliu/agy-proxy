@@ -18,7 +18,7 @@ use crate::config::RuntimeConfig;
 use crate::detector::{
     QuotaScope, SseEventScanner, classify_quota_scope, evaluate_chunk_json,
     extract_available_models, extract_candidate_text, extract_first_https_url,
-    extract_quota_buckets_from_summary, extract_usage_delta, inspect_request,
+    extract_quota_buckets_from_summary, extract_usage_delta, finalize_eof_verdict, inspect_request,
     is_account_disabled_http_error, is_account_verification_http_error,
     is_authoritative_catalog_request, is_model_not_found_http_error, is_quota_http_error,
     parse_quota_cooldown,
@@ -99,6 +99,8 @@ const WARMUP_SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(90);
 const PROBE_SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(150);
 /// CLI HTTP client timeout for `/_proxy/accounts/{target}/test`: `150s` server probe bound plus `30s` headroom.
 pub const PROBE_HTTP_TIMEOUT: Duration = Duration::from_secs(180);
+/// Request timeout for non-streaming preflight calls (`loadCodeAssist`, `fetchAvailableModels`, `retrieveUserQuotaSummary`).
+const NON_STREAMING_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
 const DEEP_PROBE_CONTEXT_BYTES: usize = 560_000;
 const DEEP_PROBE_MIN_PROMPT_TOKENS: u64 = 135_000;
 const WORLD_KNOWLEDGE_SCHEMA: &str = r#"{"type":"object","properties":{"known":{"type":"boolean"},"reactive_crate":{"type":"string"},"author_github":{"type":"string"},"tail_marker":{"type":"string"},"summary":{"type":"string"}},"required":["known","reactive_crate","author_github","tail_marker","summary"],"additionalProperties":false}"#;
@@ -1332,13 +1334,15 @@ async fn handle_pinned_passthrough(
             state.config.upstream_base.trim_end_matches('/'),
             path_and_query
         );
-        let r = state
+        let mut req_builder = state
             .http
             .request(method.clone(), &target_url)
             .headers(out_headers)
-            .body(out_body.into_owned())
-            .send()
-            .await?;
+            .body(out_body.into_owned());
+        if !path_and_query.contains("alt=sse") {
+            req_builder = req_builder.timeout(NON_STREAMING_UPSTREAM_TIMEOUT);
+        }
+        let r = req_builder.send().await?;
         if r.status() == StatusCode::UNAUTHORIZED && !force_refresh {
             force_refresh = true;
             continue;
@@ -1458,6 +1462,16 @@ async fn handle_pinned_passthrough(
                     _ => {}
                 }
             }
+        }
+        if insp.is_streaming_generation
+            && !is_warmup
+            && !saw_in_band_quota
+            && tele.observed_prompt_tokens.is_none()
+            && tele.context_loss_detail.is_none()
+            && let crate::detector::StreamVerdict::ContextLoss { detail, .. } =
+                finalize_eof_verdict(insp.context_profile.as_ref(), &tele.candidate_text)
+        {
+            tele.context_loss_detail = Some(detail);
         }
         if insp.is_generation && !saw_in_band_quota {
             tele.generation_succeeded = true;
@@ -1653,7 +1667,7 @@ fn resolve_in_band_quota(
     let now = now_unix();
     let cooldown = if cooldown == default_cooldown {
         snap.cached_reset_for_model(model, now)
-            .map(|ts| Duration::from_secs(ts - now))
+            .map(|ts| Duration::from_secs(ts.saturating_sub(now)))
             .unwrap_or(cooldown)
     } else {
         cooldown

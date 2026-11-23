@@ -40,6 +40,9 @@ pub enum ProxyError {
     #[error("HTTP header/URI error: {0}")]
     InvalidHttp(String),
 
+    #[error("{0}")]
+    Control(String),
+
     #[error("OAuth error: {0}")]
     OAuth(String),
 
@@ -61,7 +64,7 @@ impl ProxyError {
             Self::BrokenUpstreamStream => (StatusCode::BAD_GATEWAY, "UNAVAILABLE"),
             Self::InvalidHttp(_) => (StatusCode::BAD_REQUEST, "INVALID_ARGUMENT"),
             Self::AccountNotFound(_) => (StatusCode::NOT_FOUND, "NOT_FOUND"),
-            Self::Io(_) | Self::Json(_) | Self::Http(_) | Self::OAuth(_) => {
+            Self::Io(_) | Self::Json(_) | Self::Http(_) | Self::Control(_) | Self::OAuth(_) => {
                 (StatusCode::BAD_GATEWAY, "INTERNAL")
             }
         };
