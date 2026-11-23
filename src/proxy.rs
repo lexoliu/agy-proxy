@@ -1259,8 +1259,6 @@ async fn execute_passthrough_loop(
             }
         }
 
-        ctx.clear_outage();
-
         if status.is_success() && is_sse_response(&ctx.path_and_query, &resp_headers) {
             match handle_sse_stream(
                 resp,
@@ -1273,6 +1271,7 @@ async fn execute_passthrough_loop(
             .await
             {
                 Ok(SseOutcome::Relay(response)) => {
+                    ctx.clear_outage();
                     if ctx.inspection.is_generation {
                         trigger_auto_refresh_after_real_request(
                             &ctx.state,
@@ -1284,6 +1283,7 @@ async fn execute_passthrough_loop(
                     return Ok(PassthroughOutcome::Respond(response));
                 }
                 Ok(SseOutcome::QuotaError { cooldown, reason }) => {
+                    ctx.clear_outage();
                     let scope = classify_quota_scope(&reason, ctx.inspection.model.as_deref());
                     // When the in-band frame omitted an explicit retry delay, prefer
                     // the account's cached bucket reset over the generic fallback.
@@ -1309,6 +1309,7 @@ async fn execute_passthrough_loop(
                     continue;
                 }
                 Ok(SseOutcome::ContextLoss { detail }) => {
+                    ctx.clear_outage();
                     disable_entire_account(
                         &ctx.state,
                         &snap.email,
@@ -1348,7 +1349,10 @@ async fn execute_passthrough_loop(
         }
 
         let mut resp_bytes = match resp.bytes().await {
-            Ok(b) => b,
+            Ok(b) => {
+                ctx.clear_outage();
+                b
+            }
             Err(err) => {
                 let reason = format!("response body transport drop: {err}");
                 match ctx.decide_network_retry(&reason, is_sse_req, in_sse_keepalive) {

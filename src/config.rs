@@ -45,6 +45,10 @@ pub struct Cli {
     )]
     pub upstream: String,
 
+    /// Path or executable name of the `agy` CLI used for `/usage`, warmups, and health probes.
+    #[arg(long, env = "AGY_PROXY_AGY_BIN", global = true)]
+    pub agy_bin: Option<PathBuf>,
+
     #[command(subcommand)]
     pub command: Command,
 }
@@ -338,6 +342,77 @@ pub fn resolve_state_path(explicit: Option<PathBuf>) -> PathBuf {
         .join("accounts.json")
 }
 
+/// Resolves the `agy` executable path, honoring an explicit `--agy-bin` /
+/// `AGY_PROXY_AGY_BIN` override first and otherwise searching `PATH` plus
+/// standard user/Homebrew bin directories (`~/.local/bin`, `~/.cargo/bin`,
+/// `/opt/homebrew/bin`, `/usr/local/bin`) so supervised daemons started with a
+/// minimal `PATH` still locate `agy`.
+pub fn resolve_agy_bin(explicit: Option<PathBuf>) -> String {
+    resolve_agy_bin_with_env(
+        explicit,
+        std::env::var_os("PATH").as_deref(),
+        dirs::home_dir().as_deref(),
+    )
+}
+
+/// Pure form of [`resolve_agy_bin`] taking the probed `PATH` and home directory.
+pub fn resolve_agy_bin_with_env(
+    explicit: Option<PathBuf>,
+    path_env: Option<&std::ffi::OsStr>,
+    home_dir: Option<&std::path::Path>,
+) -> String {
+    if let Some(p) = explicit {
+        let s = p.to_string_lossy();
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+
+    let exe_name = if cfg!(windows) { "agy.exe" } else { "agy" };
+    let mut search_dirs: Vec<PathBuf> = path_env
+        .map(std::env::split_paths)
+        .into_iter()
+        .flatten()
+        .collect();
+    if let Some(home) = home_dir {
+        search_dirs.push(home.join(".local").join("bin"));
+        search_dirs.push(home.join(".cargo").join("bin"));
+    }
+    #[cfg(unix)]
+    {
+        search_dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        search_dirs.push(PathBuf::from("/usr/local/bin"));
+    }
+
+    for dir in search_dirs {
+        let candidate = dir.join(exe_name);
+        if is_executable_file(&candidate) {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+
+    "agy".to_owned()
+}
+
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 /// Detects whether this process runs under a supervisor (`launchd` `KeepAlive`,
 /// `systemd` `Restart=`) that relaunches it after exit. An explicit
 /// `--supervised`/`AGY_PROXY_SUPERVISED` setting always wins over auto-detection.
@@ -367,4 +442,49 @@ pub fn detect_process_supervisor_from_env(
         return true;
     }
     xpc_service.is_some_and(|s| !s.is_empty() && s != "0" && !s.starts_with("application."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_agy_bin_finds_local_bin_under_minimal_launchd_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("agy_bin_test_{}", uuid::Uuid::new_v4()));
+        let local_bin = root.join(".local").join("bin");
+        let path_bin = root.join("custom_path");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        std::fs::create_dir_all(&path_bin).unwrap();
+
+        let local_agy = local_bin.join("agy");
+        std::fs::write(&local_agy, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&local_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Minimal launchd PATH without `~/.local/bin` still resolves `~/.local/bin/agy`.
+        let resolved = resolve_agy_bin_with_env(
+            None,
+            Some(std::ffi::OsStr::new("/usr/bin:/bin")),
+            Some(&root),
+        );
+        assert_eq!(resolved, local_agy.to_string_lossy());
+
+        // An executable earlier in `PATH` takes precedence over `~/.local/bin`.
+        let path_agy = path_bin.join("agy");
+        std::fs::write(&path_agy, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&path_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let resolved_path = resolve_agy_bin_with_env(None, Some(path_bin.as_os_str()), Some(&root));
+        assert_eq!(resolved_path, path_agy.to_string_lossy());
+
+        // Explicit `--agy-bin` / `AGY_PROXY_AGY_BIN` always wins.
+        let explicit = PathBuf::from("/custom/opt/agy");
+        assert_eq!(
+            resolve_agy_bin_with_env(Some(explicit), Some(path_bin.as_os_str()), Some(&root)),
+            "/custom/opt/agy"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

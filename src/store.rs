@@ -272,6 +272,7 @@ pub fn model_quota_group(model: &str) -> &'static str {
         || lower.contains("gpt")
         || lower.contains("opus")
         || lower.contains("sonnet")
+        || lower.contains("haiku")
     {
         "3p"
     } else if lower.contains("argon") || lower.contains("orchestrator-g1-pro") {

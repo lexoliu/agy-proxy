@@ -13,7 +13,7 @@ use tracing_subscriber::EnvFilter;
 
 use agy_proxy::config::{
     AutoRefreshAction, Cli, Command, GOOGLE_TOKEN_URL, RuntimeConfig, detect_process_supervisor,
-    resolve_state_path,
+    resolve_agy_bin, resolve_state_path,
 };
 use agy_proxy::detector::ContextWatermarkCache;
 use agy_proxy::error::ProxyError;
@@ -58,6 +58,7 @@ async fn run() -> Result<(), ProxyError> {
     let cli = Cli::parse();
     let state_path = resolve_state_path(cli.state);
     let state_display = state_path.display().to_string();
+    let agy_bin = resolve_agy_bin(cli.agy_bin);
     let (oauth_client_id, oauth_client_secret) = RuntimeConfig::oauth_credentials_from_env();
     let http = build_http_client()?;
 
@@ -88,7 +89,7 @@ async fn run() -> Result<(), ProxyError> {
             let config = RuntimeConfig {
                 upstream_base: cli.upstream,
                 oauth_token_url: GOOGLE_TOKEN_URL.to_owned(),
-                agy_bin: "agy".to_owned(),
+                agy_bin,
                 context_loss_cooldown: Duration::from_secs(context_loss_cooldown_secs),
                 default_quota_cooldown: Duration::from_secs(default_quota_cooldown_secs),
                 context_guard_min_history_bytes,
@@ -107,6 +108,7 @@ async fn run() -> Result<(), ProxyError> {
                 pid = std::process::id(),
                 %listen,
                 upstream = %config.upstream_base,
+                agy_bin = %config.agy_bin,
                 accounts = count,
                 auto_refresh_5h = auto_refresh_enabled,
                 supervised,
@@ -235,9 +237,7 @@ async fn run() -> Result<(), ProxyError> {
                         .cloned()
                         .map(serde_json::from_value)
                         .transpose()
-                        .map_err(|e| {
-                            ProxyError::InvalidHttp(format!("invalid accounts JSON: {e}"))
-                        })?
+                        .map_err(|e| ProxyError::Control(format!("invalid accounts JSON: {e}")))?
                         .unwrap_or_default();
                     (list, cfg)
                 } else {
@@ -247,6 +247,7 @@ async fn run() -> Result<(), ProxyError> {
                         let store_arc = Arc::new(RwLock::new(store));
                         let runtime_cfg = offline_runtime_config(
                             cli.upstream,
+                            agy_bin,
                             oauth_client_id,
                             oauth_client_secret,
                         );
@@ -391,7 +392,7 @@ async fn run() -> Result<(), ProxyError> {
             if !resp.status().is_success() {
                 let code = resp.status();
                 let msg = resp.text().await.unwrap_or_default();
-                return Err(ProxyError::InvalidHttp(format!(
+                return Err(ProxyError::Control(format!(
                     "restart failed with HTTP {code}: {msg}"
                 )));
             }
@@ -439,7 +440,7 @@ async fn run() -> Result<(), ProxyError> {
                     "Restarted agy-proxy gracefully on {base} (old_pid={old_pid} -> new_pid={pid}, draining_old_requests={draining_reqs}, supervised={supervised})"
                 ),
                 None => {
-                    return Err(ProxyError::InvalidHttp(format!(
+                    return Err(ProxyError::Control(format!(
                         "triggered restart on old_pid={old_pid}, but replacement did not answer on {status_url} within {}s (supervised={supervised})",
                         readiness_budget.as_secs()
                     )));
@@ -459,23 +460,28 @@ async fn run() -> Result<(), ProxyError> {
                 url::form_urlencoded::byte_serialize(target.as_bytes()).collect::<String>(),
             );
             let payload = serde_json::json!({ "model": model, "quick": quick });
-            let live_report: Option<AccountProbeReport> = match send_live_control_json(
-                http.post(&url).json(&payload).timeout(PROBE_HTTP_TIMEOUT),
-            )
-            .await?
-            {
-                Some(v) => Some(serde_json::from_value(v).map_err(|e| {
-                    ProxyError::InvalidHttp(format!("invalid probe report JSON: {e}"))
-                })?),
-                None => None,
-            };
+            let live_report: Option<AccountProbeReport> =
+                match send_live_control_json(
+                    http.post(&url).json(&payload).timeout(PROBE_HTTP_TIMEOUT),
+                )
+                .await?
+                {
+                    Some(v) => Some(serde_json::from_value(v).map_err(|e| {
+                        ProxyError::Control(format!("invalid probe report JSON: {e}"))
+                    })?),
+                    None => None,
+                };
 
             let report: AccountProbeReport = if let Some(r) = live_report {
                 r
             } else {
                 let store = Arc::new(RwLock::new(AccountStore::load(state_path).await?));
-                let cfg =
-                    offline_runtime_config(cli.upstream, oauth_client_id, oauth_client_secret);
+                let cfg = offline_runtime_config(
+                    cli.upstream,
+                    agy_bin,
+                    oauth_client_id,
+                    oauth_client_secret,
+                );
                 probe_and_update_account(
                     store,
                     http.clone(),
@@ -641,6 +647,7 @@ async fn run() -> Result<(), ProxyError> {
                         }
                         let cfg = offline_runtime_config(
                             cli.upstream,
+                            agy_bin,
                             oauth_client_id,
                             oauth_client_secret,
                         );
@@ -838,7 +845,7 @@ fn is_proxy_offline_error(err: &reqwest::Error) -> bool {
 }
 
 /// Sends a control request to a live proxy and classifies the outcome:
-/// `Ok(Some(json))` on 2xx, `Err(InvalidHttp)` on any other status, `Ok(None)`
+/// `Ok(Some(json))` on 2xx, `Err(Control)` on any other status, `Ok(None)`
 /// only when the connection was refused (no proxy listening — the offline disk
 /// fallback is safe), and `Err(Http)` on timeouts/transport errors so CLI
 /// commands never rewrite `accounts.json` behind a live-but-slow proxy.
@@ -850,7 +857,7 @@ async fn send_live_control_json(
         Ok(resp) => {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            Err(ProxyError::InvalidHttp(format!(
+            Err(ProxyError::Control(format!(
                 "live proxy returned HTTP {status}: {body}"
             )))
         }
@@ -861,13 +868,14 @@ async fn send_live_control_json(
 
 fn offline_runtime_config(
     upstream_base: String,
+    agy_bin: String,
     oauth_client_id: String,
     oauth_client_secret: String,
 ) -> RuntimeConfig {
     RuntimeConfig {
         upstream_base,
         oauth_token_url: GOOGLE_TOKEN_URL.to_owned(),
-        agy_bin: "agy".to_owned(),
+        agy_bin,
         context_loss_cooldown: Duration::from_secs(21_600),
         default_quota_cooldown: Duration::from_secs(60),
         context_guard_min_history_bytes: 60_000,
@@ -1468,7 +1476,7 @@ mod tests {
             "timeout on a live proxy must be Err(Http), got {timed_out:?}"
         );
 
-        // Live proxy answering non-2xx → InvalidHttp, never the offline fallback.
+        // Live proxy answering non-2xx → Control, never the offline fallback or "HTTP header/URI error".
         let err_app = axum::Router::new().route(
             "/_proxy/missing",
             axum::routing::get(|| async { (axum::http::StatusCode::NOT_FOUND, "gone") }),
@@ -1483,10 +1491,12 @@ mod tests {
                 .timeout(Duration::from_secs(2)),
         )
         .await;
+        let err = http_err.expect_err("HTTP 404 on a live proxy must fail");
         assert!(
-            matches!(http_err, Err(ProxyError::InvalidHttp(_))),
-            "HTTP 404 on a live proxy must be Err(InvalidHttp), got {http_err:?}"
+            matches!(err, ProxyError::Control(_)),
+            "HTTP 404 on a live proxy must be Err(Control), got {err:?}"
         );
+        assert!(!err.to_string().contains("HTTP header/URI error"));
 
         // Closed port → ECONNREFUSED → Ok(None) (safe offline fallback).
         let refused_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
