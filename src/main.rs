@@ -20,7 +20,7 @@ use agy_proxy::error::ProxyError;
 use agy_proxy::oauth;
 use agy_proxy::probe::{
     AccountProbeReport, AccountWarmupReport, PROBE_HTTP_TIMEOUT, probe_and_update_account,
-    refresh_all_quotas_via_agy,
+    refresh_all_quotas,
 };
 use agy_proxy::proxy::{
     AppState, ControlHandles, ShutdownMode, build_router, run_auto_refresh_sweep,
@@ -251,7 +251,7 @@ async fn run() -> Result<(), ProxyError> {
                             oauth_client_id,
                             oauth_client_secret,
                         );
-                        warnings = refresh_all_quotas_via_agy(
+                        warnings = refresh_all_quotas(
                             Arc::clone(&store_arc),
                             http.clone(),
                             &runtime_cfg,
@@ -1085,7 +1085,7 @@ fn print_accounts_view(
                     )
                 );
             } else {
-                println!("  {}", s.dim("○ quota not yet observed via agy"));
+                println!("  {}", s.dim("○ quota not yet observed"));
             }
         } else {
             for b in &item.quota_buckets {

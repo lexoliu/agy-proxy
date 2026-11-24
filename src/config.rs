@@ -45,7 +45,7 @@ pub struct Cli {
     )]
     pub upstream: String,
 
-    /// Path or executable name of the `agy` CLI used for `/usage`, warmups, and health probes.
+    /// Path or executable name of the `agy` CLI used for warmups and health probes.
     #[arg(long, env = "AGY_PROXY_AGY_BIN", global = true)]
     pub agy_bin: Option<PathBuf>,
 
@@ -143,13 +143,13 @@ pub enum Command {
         proxy_url: String,
     },
 
-    /// List configured accounts, live quota progress bars (via `agy -p /usage`), usage, and health status.
+    /// List configured accounts, live quota progress bars, usage, and health status.
     Accounts {
         /// Base URL of a running `agy-proxy serve` instance for live in-memory state.
         #[arg(long, env = "AGY_PROXY_URL", default_value = "http://127.0.0.1:18787")]
         proxy_url: String,
 
-        /// Show cached state without fetching live quota via `agy -p /usage`.
+        /// Show cached state without fetching live quota from upstream.
         #[arg(long)]
         cached: bool,
     },

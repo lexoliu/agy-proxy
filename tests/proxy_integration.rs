@@ -29,6 +29,8 @@ struct MockUpstreamLog {
 struct RecordedCall {
     path_and_query: String,
     auth: Option<String>,
+    user_agent: Option<String>,
+    content_type: Option<String>,
     custom_header: Option<String>,
     body: Vec<u8>,
 }
@@ -138,6 +140,16 @@ where
                     .get("authorization")
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_owned);
+                let user_agent = req
+                    .headers()
+                    .get("user-agent")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let content_type = req
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
                 let custom = req
                     .headers()
                     .get("x-goog-request-reason")
@@ -150,6 +162,8 @@ where
                 let call = RecordedCall {
                     path_and_query: pq,
                     auth,
+                    user_agent,
+                    content_type,
                     custom_header: custom,
                     body,
                 };
@@ -1271,42 +1285,23 @@ print(json.dumps({"result": text}))
 }
 
 #[tokio::test]
-async fn refresh_endpoint_replays_agy_usage_per_account_and_updates_quotas() {
-    use std::os::unix::fs::PermissionsExt;
-
+async fn refresh_endpoint_queries_upstream_directly_with_cli_fingerprint_and_updates_quotas() {
     let tmp = std::env::temp_dir().join(format!("agy_proxy_test_{}.json", uuid::Uuid::new_v4()));
-    let mock_agy = std::env::temp_dir().join(format!("mock_agy_usage_{}.py", uuid::Uuid::new_v4()));
-    std::fs::write(
-        &mock_agy,
-        r#"#!/usr/bin/env python3
-import json, os, sys, urllib.request
-args = sys.argv[1:]
-assert "-p" in args and args[args.index("-p") + 1] == "/usage", args
-assert "--disable-slash-commands" not in args, args
-base = os.environ["CLOUD_CODE_URL"].rstrip("/")
-for ep in ("/v1internal:loadCodeAssist", "/v1internal:retrieveUserQuotaSummary"):
-    req = urllib.request.Request(
-        base + ep,
-        data=b"{}",
-        headers={"Content-Type": "application/json", "User-Agent": "mock-agy/1.0"},
-    )
-    with urllib.request.urlopen(req, timeout=10) as r:
-        r.read()
-print("quota loaded")
-"#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&mock_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let (upstream_url, _log, up_handle) = start_mock_upstream(|call| async move {
+    let (upstream_url, log, up_handle) = start_mock_upstream(|call| async move {
         if call.path_and_query.contains("loadCodeAssist") {
-            let proj = if call.auth.as_deref() == Some("Bearer tok-a") {
-                "proj-a-live"
+            let (proj, paid_tier) = if call.auth.as_deref() == Some("Bearer tok-a") {
+                ("proj-a-live", "g1-ultra-tier")
             } else {
-                "proj-b-live"
+                ("proj-b-live", "g1-pro-tier")
             };
             return Response::new(Body::from(
-                json!({ "cloudaicompanionProject": { "id": proj } }).to_string(),
+                json!({
+                    "currentTier": { "id": "free-tier" },
+                    "paidTier": { "id": paid_tier },
+                    "cloudaicompanionProject": { "id": proj }
+                })
+                .to_string(),
             ));
         }
         if call.path_and_query.contains("retrieveUserQuotaSummary") {
@@ -1364,9 +1359,10 @@ print("quota loaded")
         .unwrap();
 
     let store = Arc::new(RwLock::new(store_init));
+    // Nonexistent `agy_bin` proves quota refresh never spawns `agy`.
     let state = test_app_state(
         upstream_url,
-        mock_agy.to_string_lossy().into_owned(),
+        "/nonexistent/agy-must-not-be-invoked".to_owned(),
         Arc::clone(&store),
         ControlHandles::default(),
     );
@@ -1390,6 +1386,8 @@ print("quota loaded")
     assert_eq!(items.len(), 2);
     assert_eq!(items[0]["project_id"], "proj-a-live");
     assert_eq!(items[1]["project_id"], "proj-b-live");
+    assert_eq!(items[0]["account_tier"], "free-tier+g1-ultra-tier");
+    assert_eq!(items[1]["account_tier"], "free-tier+g1-pro-tier");
     assert_eq!(items[0]["quota_buckets"].as_array().unwrap().len(), 2);
     assert_eq!(items[1]["quota_buckets"].as_array().unwrap().len(), 1);
     assert_eq!(items[1]["disabled_kind"], "context_loss");
@@ -1402,35 +1400,35 @@ print("quota loaded")
         items[0]["status"]
     );
 
+    let expected_ua = agy_proxy::probe::default_client_user_agent();
+    let calls = log.calls.lock().await.clone();
+    assert_eq!(calls.len(), 4);
+    for call in &calls {
+        assert_eq!(call.user_agent.as_deref(), Some(expected_ua.as_str()));
+        assert_eq!(call.content_type.as_deref(), Some("application/json"));
+        let body_json: Value = serde_json::from_slice(&call.body).unwrap();
+        if call.path_and_query.contains("loadCodeAssist") {
+            assert_eq!(body_json, json!({"metadata": {"ideType": "ANTIGRAVITY"}}));
+        } else if call.path_and_query.contains("retrieveUserQuotaSummary") {
+            let expected_proj = if call.auth.as_deref() == Some("Bearer tok-a") {
+                "proj-a-live"
+            } else {
+                "proj-b-live"
+            };
+            assert_eq!(body_json, json!({"project": expected_proj}));
+        } else {
+            panic!("unexpected upstream call: {}", call.path_and_query);
+        }
+    }
+
     server_handle.abort();
     up_handle.abort();
-    let _ = std::fs::remove_file(&mock_agy);
     let _ = std::fs::remove_file(&tmp);
 }
 
 #[tokio::test]
 async fn live_upsert_promote_and_remove_persist_across_refresh() {
-    use std::os::unix::fs::PermissionsExt;
-
     let tmp = std::env::temp_dir().join(format!("agy_proxy_test_{}.json", uuid::Uuid::new_v4()));
-    let mock_agy = std::env::temp_dir().join(format!("mock_agy_live_{}.py", uuid::Uuid::new_v4()));
-    std::fs::write(
-        &mock_agy,
-        r#"#!/usr/bin/env python3
-import os, urllib.request
-base = os.environ["CLOUD_CODE_URL"].rstrip("/")
-req = urllib.request.Request(
-    base + "/v1internal:retrieveUserQuotaSummary",
-    data=b"{}",
-    headers={"Content-Type": "application/json"},
-)
-with urllib.request.urlopen(req, timeout=10) as r:
-    r.read()
-print("ok")
-"#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&mock_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let (upstream_url, _log, up_handle) = start_mock_upstream(|call| async move {
         if call.path_and_query.contains("retrieveUserQuotaSummary") {
@@ -1466,7 +1464,7 @@ print("ok")
     let store = Arc::new(RwLock::new(store_init));
     let state = test_app_state(
         upstream_url,
-        mock_agy.to_string_lossy().into_owned(),
+        "/nonexistent/agy-must-not-be-invoked".to_owned(),
         Arc::clone(&store),
         ControlHandles::default(),
     );
@@ -1532,47 +1530,12 @@ print("ok")
 
     server_handle.abort();
     up_handle.abort();
-    let _ = std::fs::remove_file(&mock_agy);
     let _ = std::fs::remove_file(&tmp);
 }
 
 #[tokio::test]
 async fn refresh_marks_ineligible_account_needs_verification_and_clears_once_verified() {
-    use std::os::unix::fs::PermissionsExt;
-
     let tmp = std::env::temp_dir().join(format!("agy_proxy_test_{}.json", uuid::Uuid::new_v4()));
-    let mock_agy = std::env::temp_dir().join(format!("mock_agy_verif_{}.py", uuid::Uuid::new_v4()));
-    std::fs::write(
-        &mock_agy,
-        r#"#!/usr/bin/env python3
-import json, os, sys, urllib.request
-base = os.environ["CLOUD_CODE_URL"].rstrip("/")
-req = urllib.request.Request(
-    base + "/v1internal:loadCodeAssist",
-    data=b"{}",
-    headers={"Content-Type": "application/json"},
-)
-with urllib.request.urlopen(req, timeout=10) as r:
-    lca = json.loads(r.read().decode())
-if "currentTier" not in lca and lca.get("ineligibleTiers"):
-    url = lca["ineligibleTiers"][0]["validationUrl"]
-    sys.stderr.write(
-        "error: Eligibility check failed: Your current account is not eligible for Antigravity. Verify your account to continue.\n\n"
-        f"Please verify your account in your browser to continue:\n{url}\n"
-    )
-    sys.exit(1)
-req2 = urllib.request.Request(
-    base + "/v1internal:retrieveUserQuotaSummary",
-    data=b"{}",
-    headers={"Content-Type": "application/json"},
-)
-with urllib.request.urlopen(req2, timeout=10) as r:
-    r.read()
-print("ok")
-"#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&mock_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let verified_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let vf_clone = Arc::clone(&verified_flag);
@@ -1629,7 +1592,7 @@ print("ok")
     )));
     let state = test_app_state(
         upstream_url,
-        mock_agy.to_string_lossy().into_owned(),
+        "/nonexistent/agy-must-not-be-invoked".to_owned(),
         Arc::clone(&store),
         ControlHandles::default(),
     );
@@ -1691,7 +1654,6 @@ print("ok")
 
     server_handle.abort();
     up_handle.abort();
-    let _ = std::fs::remove_file(&mock_agy);
     let _ = std::fs::remove_file(&tmp);
 }
 
@@ -3195,5 +3157,274 @@ async fn post_header_body_drop_respects_non_sse_retry_cap_instead_of_looping() {
 
     proxy_handle.abort();
     up_handle.abort();
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[tokio::test]
+async fn refresh_reuses_captured_cli_user_agent_and_ignores_ide_user_agent() {
+    let tmp = std::env::temp_dir().join(format!("agy_proxy_test_{}.json", uuid::Uuid::new_v4()));
+
+    let (upstream_url, log, up_handle) = start_mock_upstream(|call| async move {
+        if call.path_and_query.contains("loadCodeAssist") {
+            return Response::new(Body::from(
+                json!({
+                    "currentTier": {"id": "free-tier"},
+                    "cloudaicompanionProject": "proj-a"
+                })
+                .to_string(),
+            ));
+        }
+        if call.path_and_query.contains("retrieveUserQuotaSummary") {
+            return Response::new(Body::from(
+                json!({
+                    "groups": [{
+                        "displayName": "Gemini Models",
+                        "buckets": [{
+                            "bucketId": "gemini-5h",
+                            "remainingFraction": 0.95,
+                            "resetTime": "2099-01-01T05:00:00Z"
+                        }]
+                    }]
+                })
+                .to_string(),
+            ));
+        }
+        Response::new(Body::from("{}"))
+    })
+    .await;
+
+    let store = Arc::new(RwLock::new(AccountStore::new(
+        tmp.clone(),
+        vec![make_account("a@gmail.com", "tok-a", "proj-a")],
+    )));
+    let state = test_app_state(
+        upstream_url,
+        "/nonexistent/agy-must-not-be-invoked".to_owned(),
+        Arc::clone(&store),
+        ControlHandles::default(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(state)).await;
+    });
+
+    let client = reqwest::Client::new();
+    // An IDE User-Agent must not be recorded as the CLI fingerprint.
+    let ide_resp = client
+        .post(format!("http://{addr}/v1internal:loadCodeAssist"))
+        .header("user-agent", "antigravity/1.5.16 darwin/arm64")
+        .header("content-type", "application/json")
+        .body(r#"{"metadata":{"ideType":"ANTIGRAVITY"}}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ide_resp.status(), StatusCode::OK);
+    assert_eq!(store.read().await.client_user_agent(), None);
+
+    // A live CLI User-Agent is captured and persisted for subsequent direct quota refreshes.
+    let live_cli_ua = "antigravity/cli/1.6.0 (aidev_client; os_type=darwin; arch=arm64; cl=1099999999; auth_method=consumer)";
+    let cli_resp = client
+        .post(format!("http://{addr}/v1internal:loadCodeAssist"))
+        .header("user-agent", live_cli_ua)
+        .header("content-type", "application/json")
+        .body(r#"{"metadata":{"ideType":"ANTIGRAVITY"}}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cli_resp.status(), StatusCode::OK);
+    assert_eq!(store.read().await.client_user_agent(), Some(live_cli_ua));
+
+    log.calls.lock().await.clear();
+
+    let refresh_resp = client
+        .post(format!("http://{addr}/_proxy/accounts/refresh"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refresh_resp.status(), StatusCode::OK);
+    let payload: Value = refresh_resp.json().await.unwrap();
+    assert_eq!(payload["refresh_warnings"].as_array().unwrap().len(), 0);
+
+    let calls = log.calls.lock().await.clone();
+    assert_eq!(calls.len(), 2);
+    for call in &calls {
+        assert_eq!(call.user_agent.as_deref(), Some(live_cli_ua));
+    }
+    let reloaded = AccountStore::load(tmp.clone()).await.unwrap();
+    assert_eq!(reloaded.client_user_agent(), Some(live_cli_ua));
+
+    server_handle.abort();
+    up_handle.abort();
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[tokio::test]
+async fn refresh_handles_403_validation_required_403_banned_and_401_token_retry() {
+    let tmp = std::env::temp_dir().join(format!("agy_proxy_test_{}.json", uuid::Uuid::new_v4()));
+
+    // Mock Google OAuth token endpoint for the 401 retry account.
+    let oauth_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let oauth_addr = oauth_listener.local_addr().unwrap();
+    let oauth_handle = tokio::spawn(async move {
+        let app = Router::new().fallback(post(|| async {
+            axum::Json(json!({
+                "access_token": "tok-refreshed",
+                "expires_in": 3600
+            }))
+        }));
+        let _ = axum::serve(oauth_listener, app).await;
+    });
+
+    let verified_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let vf_cb = Arc::clone(&verified_flag);
+    let (upstream_url, _log, up_handle) = start_mock_upstream(move |call| {
+        let verified = vf_cb.load(std::sync::atomic::Ordering::SeqCst);
+        async move {
+            let auth = call.auth.as_deref().unwrap_or_default();
+            if auth == "Bearer tok-stale" {
+                let mut r = Response::new(Body::from(
+                    json!({"error": {"code": 401, "message": "Invalid Credentials"}}).to_string(),
+                ));
+                *r.status_mut() = StatusCode::UNAUTHORIZED;
+                return r;
+            }
+            if call.path_and_query.contains("loadCodeAssist") {
+                return Response::new(Body::from(
+                    json!({
+                        "currentTier": {"id": "free-tier"},
+                        "paidTier": {"id": "g1-ultra-tier"},
+                        "cloudaicompanionProject": "aicode-consumers"
+                    })
+                    .to_string(),
+                ));
+            }
+            if call.path_and_query.contains("retrieveUserQuotaSummary") {
+                if auth == "Bearer tok-verify" && !verified {
+                    let mut r = Response::new(Body::from(
+                        json!({
+                            "error": {
+                                "code": 403,
+                                "message": "Verify your account to continue.",
+                                "status": "PERMISSION_DENIED",
+                                "details": [{
+                                    "reason": "VALIDATION_REQUIRED",
+                                    "metadata": {
+                                        "validation_url": "https://accounts.google.com/v3/signin/continue?plt=quota403"
+                                    }
+                                }]
+                            }
+                        })
+                        .to_string(),
+                    ));
+                    *r.status_mut() = StatusCode::FORBIDDEN;
+                    return r;
+                }
+                if auth == "Bearer tok-banned" {
+                    let mut r = Response::new(Body::from(
+                        json!({
+                            "error": {
+                                "code": 403,
+                                "message": "This service has been disabled in this account for violation of Terms of Service.",
+                                "status": "PERMISSION_DENIED"
+                            }
+                        })
+                        .to_string(),
+                    ));
+                    *r.status_mut() = StatusCode::FORBIDDEN;
+                    return r;
+                }
+                return Response::new(Body::from(
+                    json!({
+                        "groups": [{
+                            "displayName": "Gemini Models",
+                            "buckets": [{
+                                "bucketId": "gemini-5h",
+                                "remainingFraction": 0.99,
+                                "resetTime": "2099-01-01T05:00:00Z"
+                            }]
+                        }]
+                    })
+                    .to_string(),
+                ));
+            }
+            Response::new(Body::from("{}"))
+        }
+    })
+    .await;
+
+    let store = Arc::new(RwLock::new(AccountStore::new(
+        tmp.clone(),
+        vec![
+            make_account("verify@gmail.com", "tok-verify", "aicode-consumers"),
+            make_account("banned@gmail.com", "tok-banned", "aicode-consumers"),
+            make_account("stale@gmail.com", "tok-stale", "aicode-consumers"),
+        ],
+    )));
+    let mut state = test_app_state(
+        upstream_url,
+        "/nonexistent/agy-must-not-be-invoked".to_owned(),
+        Arc::clone(&store),
+        ControlHandles::default(),
+    );
+    state.config.oauth_token_url = format!("http://{oauth_addr}/token");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(state)).await;
+    });
+
+    let client = reqwest::Client::new();
+    let resp1: Value = client
+        .post(format!("http://{addr}/_proxy/accounts/refresh"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let warnings = resp1["refresh_warnings"].as_array().unwrap();
+    assert_eq!(
+        warnings.len(),
+        1,
+        "only banned account should warn: {warnings:?}"
+    );
+    assert!(warnings[0].as_str().unwrap().contains("banned@gmail.com"));
+
+    let accounts = resp1["accounts"].as_array().unwrap();
+    assert_eq!(accounts[0]["disabled_kind"], "verification_required");
+    assert_eq!(
+        accounts[0]["status"],
+        "NEEDS_VERIFICATION (verify in browser: https://accounts.google.com/v3/signin/continue?plt=quota403)"
+    );
+    assert_eq!(accounts[1]["disabled_kind"], "banned");
+    assert_eq!(accounts[2]["status"], "READY");
+    assert_eq!(accounts[2]["quota_buckets"][0]["remaining_fraction"], 0.99);
+    assert_eq!(
+        store.read().await.accounts()[2].access_token,
+        "tok-refreshed"
+    );
+
+    // Once browser verification completes, the next direct refresh clears NEEDS_VERIFICATION.
+    verified_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    let resp2: Value = client
+        .post(format!("http://{addr}/_proxy/accounts/refresh"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resp2["accounts"][0]["status"], "READY");
+    assert_eq!(resp2["accounts"][0]["disabled_kind"], Value::Null);
+    assert_eq!(
+        resp2["accounts"][0]["quota_buckets"][0]["remaining_fraction"],
+        0.99
+    );
+
+    server_handle.abort();
+    up_handle.abort();
+    oauth_handle.abort();
     let _ = std::fs::remove_file(&tmp);
 }

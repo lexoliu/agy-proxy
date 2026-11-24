@@ -750,6 +750,23 @@ pub fn is_authoritative_catalog_request(headers: &HeaderMap) -> bool {
     !(ua.contains("antigravity/") && !ua.contains("cli") && !ua.contains("aidev_client"))
 }
 
+/// Extracts the Antigravity CLI `User-Agent` fingerprint when `headers` originates from
+/// a real `agy` CLI client (`antigravity/cli/...` or `antigravity/...` with
+/// `aidev_client`), ignoring IDE and synthetic callers.
+pub fn extract_antigravity_cli_user_agent(headers: &HeaderMap) -> Option<String> {
+    let raw = headers
+        .get(http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())?
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    (lower.contains("antigravity/cli/")
+        || (lower.contains("antigravity/") && lower.contains("aidev_client")))
+    .then(|| raw.to_owned())
+}
+
 /// Returns true only for genuine upstream model-not-found 404s on generation/model
 /// paths, so unrelated endpoint 404s never blacklist a model. An empty body counts;
 /// a JSON `error` body must carry a `not found`/`model`/`entity` message.
@@ -1543,6 +1560,44 @@ mod tests {
         assert!(is_authoritative_catalog_request(&h));
 
         assert!(is_authoritative_catalog_request(&HeaderMap::new()));
+    }
+
+    #[test]
+    fn extract_cli_user_agent_filters_ide_and_synthetic_clients() {
+        let mut h = HeaderMap::new();
+        let live_ua = "antigravity/cli/1.5.16 (aidev_client; os_type=darwin; arch=arm64; cl=1028571191; auth_method=consumer)";
+        h.insert(
+            http::header::USER_AGENT,
+            http::HeaderValue::from_static(live_ua),
+        );
+        assert_eq!(
+            extract_antigravity_cli_user_agent(&h).as_deref(),
+            Some(live_ua)
+        );
+
+        h.insert(
+            http::header::USER_AGENT,
+            http::HeaderValue::from_static("antigravity/1.0 aidev_client/2.0"),
+        );
+        assert_eq!(
+            extract_antigravity_cli_user_agent(&h).as_deref(),
+            Some("antigravity/1.0 aidev_client/2.0")
+        );
+
+        // IDE User-Agent (no `cli` / `aidev_client`) and non-Antigravity clients are ignored.
+        for ignored in [
+            "antigravity/1.5.16 darwin/arm64",
+            "mock-agy/1.0",
+            "curl/8.7.1",
+            "   ",
+        ] {
+            h.insert(
+                http::header::USER_AGENT,
+                http::HeaderValue::from_str(ignored).unwrap(),
+            );
+            assert_eq!(extract_antigravity_cli_user_agent(&h), None);
+        }
+        assert_eq!(extract_antigravity_cli_user_agent(&HeaderMap::new()), None);
     }
 
     #[test]
