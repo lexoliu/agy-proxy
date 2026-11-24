@@ -17,11 +17,11 @@ use tokio::sync::{Mutex, RwLock};
 use crate::config::RuntimeConfig;
 use crate::detector::{
     QuotaScope, SseEventScanner, classify_quota_scope, evaluate_chunk_json,
-    extract_available_models, extract_candidate_text, extract_first_https_url,
-    extract_quota_buckets_from_summary, extract_usage_delta, finalize_eof_verdict, inspect_request,
-    is_account_disabled_http_error, is_account_verification_http_error,
-    is_authoritative_catalog_request, is_model_not_found_http_error, is_quota_http_error,
-    parse_quota_cooldown,
+    extract_antigravity_cli_user_agent, extract_available_models, extract_candidate_text,
+    extract_first_https_url, extract_quota_buckets_from_summary, extract_usage_delta,
+    finalize_eof_verdict, inspect_request, is_account_disabled_http_error,
+    is_account_verification_http_error, is_authoritative_catalog_request,
+    is_model_not_found_http_error, is_quota_http_error, parse_quota_cooldown,
 };
 use crate::error::ProxyError;
 use crate::oauth::refresh_access_token;
@@ -32,7 +32,7 @@ use crate::replay::{
 };
 use crate::store::{AccountSnapshot, AccountStore, DisableKind, FiveHourWindowState, now_unix};
 
-/// Sizes concurrent `/usage` subprocess refreshes to the host's available parallelism.
+/// Sizes concurrent direct upstream quota refreshes to the host's available parallelism.
 fn quota_refresh_concurrency() -> usize {
     std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
@@ -91,8 +91,14 @@ impl Drop for LoopbackGuard {
 pub const DEFAULT_PROBE_MODEL: &str = "gemini-4-neon-medium";
 /// Fallback probe model for tiers whose catalog excludes Neon (e.g. `Free`).
 const FALLBACK_PROBE_MODEL: &str = "gemini-3.8-flash-medium";
-/// Hard deadline on `agy -p /usage`: `30s` `--print-timeout` plus `15s` startup/OAuth slack.
-const USAGE_SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(45);
+/// Antigravity CLI version observed in live `agy 1.5.16` traffic, used only before
+/// a live `antigravity/cli/...` `User-Agent` has been captured from proxied requests.
+const DEFAULT_CLI_VERSION: &str = "1.5.16";
+/// Changelist identifier paired with `DEFAULT_CLI_VERSION` in observed `agy 1.5.16` requests.
+const DEFAULT_CLI_CL: &str = "1028571191";
+const LOAD_CODE_ASSIST_PATH: &str = "/v1internal:loadCodeAssist";
+const RETRIEVE_USER_QUOTA_SUMMARY_PATH: &str = "/v1internal:retrieveUserQuotaSummary";
+const LOAD_CODE_ASSIST_BODY: &[u8] = br#"{"metadata":{"ideType":"ANTIGRAVITY"}}"#;
 /// Hard deadline on `agy -p` warmup: `60s` `--print-timeout` plus `30s` startup/OAuth slack.
 const WARMUP_SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(90);
 /// Hard deadline on `agy -p` health probes: `120s` `--print-timeout` plus `30s` startup/OAuth slack.
@@ -171,7 +177,6 @@ pub struct AccountWarmupReport {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PinnedMode {
-    UsageOnly,
     QuickProbe,
     DeepProbe,
     Warmup,
@@ -183,7 +188,6 @@ struct PinnedTelemetry {
     cached_tokens: Option<u64>,
     expected_min_prompt_tokens: Option<u64>,
     candidate_text: String,
-    quota_captured: bool,
     generation_succeeded: bool,
     banned_reason: Option<String>,
     verification_reason: Option<String>,
@@ -229,9 +233,27 @@ async fn spawn_pinned_loopback(
     ))
 }
 
-/// Refreshes upstream quota buckets for all configured accounts by replaying `agy -p /usage`
-/// pinned per account with bounded concurrency (`QUOTA_REFRESH_CONCURRENCY`).
-pub async fn refresh_all_quotas_via_agy(
+/// Builds the fallback Antigravity CLI `User-Agent` fingerprint matching the
+/// current host OS and architecture (`antigravity/cli/<ver> (aidev_client; ...)`).
+pub fn default_client_user_agent() -> String {
+    let os_type = match std::env::consts::OS {
+        "macos" => "darwin",
+        other => other,
+    };
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "amd64",
+        other => other,
+    };
+    format!(
+        "antigravity/cli/{DEFAULT_CLI_VERSION} (aidev_client; os_type={os_type}; arch={arch}; cl={DEFAULT_CLI_CL}; auth_method=consumer)"
+    )
+}
+
+/// Refreshes upstream quota buckets, project IDs, account tiers, and verification/ban
+/// status for all configured accounts by calling `loadCodeAssist` and
+/// `retrieveUserQuotaSummary` directly with the Antigravity CLI client fingerprint.
+pub async fn refresh_all_quotas(
     store: Arc<RwLock<AccountStore>>,
     http: reqwest::Client,
     config: &RuntimeConfig,
@@ -270,84 +292,184 @@ async fn refresh_single_account_quota(
     config: &RuntimeConfig,
     email: &str,
 ) -> Result<(), String> {
-    let telemetry = Arc::new(Mutex::new(PinnedTelemetry::default()));
-    let pinned_state = PinnedProbeState {
-        store: Arc::clone(&store),
-        http,
-        config: config.clone(),
-        email: email.to_owned(),
-        model: String::new(),
-        mode: PinnedMode::UsageOnly,
-        allow_disk_save: false,
-        telemetry: Arc::clone(&telemetry),
+    let (mut project_id, user_agent) = {
+        let s = store.read().await;
+        let snap = s
+            .snapshot_for_target(email)
+            .map_err(|e| format!("{email}: {e}"))?;
+        let ua = s
+            .client_user_agent()
+            .map(str::to_owned)
+            .unwrap_or_else(default_client_user_agent);
+        (snap.project_id, ua)
     };
 
-    let (addr, loopback) = spawn_pinned_loopback(pinned_state)
-        .await
-        .map_err(|e| format!("{email}: loopback bind failed: {e}"))?;
-    let workdir = TempWorkdir::create("agy_usage").await;
-
-    let out = tokio::time::timeout(
-        USAGE_SUBPROCESS_TIMEOUT,
-        Command::new(&config.agy_bin)
-            .current_dir(&workdir.0)
-            .env("CLOUD_CODE_URL", format!("http://{addr}"))
-            .arg("--dangerously-skip-permissions")
-            .arg("--print-timeout")
-            .arg("30s")
-            .arg("-p")
-            .arg("/usage")
-            .kill_on_drop(true)
-            .output(),
+    let (lca_status, lca_body) = post_quota_endpoint(
+        &store,
+        &http,
+        config,
+        email,
+        &user_agent,
+        LOAD_CODE_ASSIST_PATH,
+        Bytes::from_static(LOAD_CODE_ASSIST_BODY),
     )
-    .await;
+    .await
+    .map_err(|e| format!("{email}: loadCodeAssist failed: {e}"))?;
 
-    loopback.shutdown().await;
-
-    let cmd_out = match out {
-        Ok(res) => res.map_err(|e| format!("{email}: failed running agy -p /usage: {e}"))?,
-        Err(_) => {
-            return Err(format!(
-                "{email}: agy -p /usage timed out after {}s",
-                USAGE_SUBPROCESS_TIMEOUT.as_secs()
-            ));
-        }
-    };
-    let captured = telemetry.lock().await.quota_captured;
-    if captured {
-        return Ok(());
+    if let Some(ban_reason) = is_account_disabled_http_error(lca_status, &lca_body) {
+        let mut s = store.write().await;
+        let _ = s.disable_account(
+            email,
+            DisableKind::Banned,
+            Duration::ZERO,
+            ban_reason.clone(),
+            now_unix(),
+        );
+        return Err(format!("{email}: {ban_reason}"));
     }
-    let stderr = String::from_utf8_lossy(&cmd_out.stderr);
-    let stdout = String::from_utf8_lossy(&cmd_out.stdout);
-    let verification_reason = telemetry
-        .lock()
-        .await
-        .verification_reason
-        .clone()
-        .or_else(|| extract_verification_from_agy_output(&stderr, &stdout));
-    if let Some(reason) = verification_reason {
+    if let Some(verif_reason) = is_account_verification_http_error(lca_status, &lca_body) {
         let mut s = store.write().await;
         let _ = s.disable_account(
             email,
             DisableKind::VerificationRequired,
             Duration::ZERO,
-            reason,
+            verif_reason,
             now_unix(),
         );
         return Ok(());
     }
-    if let Some(ban) = telemetry.lock().await.banned_reason.clone() {
-        return Err(format!("{email}: {ban}"));
+    if !lca_status.is_success() {
+        return Err(format!(
+            "{email}: loadCodeAssist returned HTTP {lca_status}: {}",
+            summarize_error_body(&lca_body)
+        ));
     }
-    let msg = if stderr.trim().is_empty() {
-        stdout.trim()
-    } else {
-        stderr.trim()
+
+    let verif = extract_verification_required_from_load_code_assist(&lca_body);
+    let project = extract_project_from_load_code_assist(&lca_body);
+    let tier = extract_current_tier_from_load_code_assist(&lca_body);
+    if verif.is_some() || project.is_some() || tier.is_some() {
+        let mut s = store.write().await;
+        if let Some(pid) = project {
+            project_id = pid.clone();
+            s.update_project(email, pid);
+        }
+        if let Some(t) = tier {
+            s.update_account_tier(email, &t);
+        }
+        if let Some(reason) = verif {
+            let _ = s.disable_account(
+                email,
+                DisableKind::VerificationRequired,
+                Duration::ZERO,
+                reason,
+                now_unix(),
+            );
+            return Ok(());
+        }
+    }
+
+    let quota_req_body = serde_json::to_vec(&json!({ "project": project_id }))
+        .map(Bytes::from)
+        .map_err(|e| format!("{email}: failed encoding quota request: {e}"))?;
+    let (quota_status, quota_body) = post_quota_endpoint(
+        &store,
+        &http,
+        config,
+        email,
+        &user_agent,
+        RETRIEVE_USER_QUOTA_SUMMARY_PATH,
+        quota_req_body,
+    )
+    .await
+    .map_err(|e| format!("{email}: retrieveUserQuotaSummary failed: {e}"))?;
+
+    if let Some(ban_reason) = is_account_disabled_http_error(quota_status, &quota_body) {
+        let mut s = store.write().await;
+        let _ = s.disable_account(
+            email,
+            DisableKind::Banned,
+            Duration::ZERO,
+            ban_reason.clone(),
+            now_unix(),
+        );
+        return Err(format!("{email}: {ban_reason}"));
+    }
+    if let Some(verif_reason) = is_account_verification_http_error(quota_status, &quota_body) {
+        let mut s = store.write().await;
+        let _ = s.disable_account(
+            email,
+            DisableKind::VerificationRequired,
+            Duration::ZERO,
+            verif_reason,
+            now_unix(),
+        );
+        return Ok(());
+    }
+    if !quota_status.is_success() {
+        return Err(format!(
+            "{email}: retrieveUserQuotaSummary returned HTTP {quota_status}: {}",
+            summarize_error_body(&quota_body)
+        ));
+    }
+
+    let now = now_unix();
+    let Some(buckets) = extract_quota_buckets_from_summary(&quota_body, now) else {
+        return Err(format!(
+            "{email}: retrieveUserQuotaSummary response contained no quota groups"
+        ));
     };
-    Err(format!(
-        "{email}: /usage did not return quota summary ({}): {msg}",
-        cmd_out.status
-    ))
+    let mut s = store.write().await;
+    s.update_quota_buckets(email, buckets, now);
+    s.clear_verification_required(email);
+    Ok(())
+}
+
+async fn post_quota_endpoint(
+    store: &RwLock<AccountStore>,
+    http: &reqwest::Client,
+    config: &RuntimeConfig,
+    email: &str,
+    user_agent: &str,
+    path: &str,
+    body: Bytes,
+) -> Result<(StatusCode, Bytes), ProxyError> {
+    let target_url = format!("{}{path}", config.upstream_base.trim_end_matches('/'));
+    let mut force_refresh = false;
+    loop {
+        let snap = {
+            let s = store.read().await;
+            s.snapshot_for_target(email)?
+        };
+        let token = ensure_account_token(store, http, config, &snap, force_refresh, false).await?;
+        let resp = http
+            .post(&target_url)
+            .header(http::header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(http::header::USER_AGENT, user_agent)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .timeout(NON_STREAMING_UPSTREAM_TIMEOUT)
+            .body(body.clone())
+            .send()
+            .await?;
+        if resp.status() == StatusCode::UNAUTHORIZED && !force_refresh {
+            force_refresh = true;
+            continue;
+        }
+        let status = resp.status();
+        let bytes = resp.bytes().await?;
+        return Ok((status, bytes));
+    }
+}
+
+fn summarize_error_body(body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(body);
+    let trimmed = text.trim();
+    const MAX_CHARS: usize = 240;
+    let mut out: String = trimmed.chars().take(MAX_CHARS).collect();
+    if trimmed.chars().count() > MAX_CHARS {
+        out.push_str("...");
+    }
+    out
 }
 
 fn extract_verification_from_agy_output(stderr: &str, stdout: &str) -> Option<String> {
@@ -1308,23 +1430,28 @@ async fn handle_pinned_passthrough(
         .await
         .map_err(|e| ProxyError::InvalidHttp(format!("failed reading probe body: {e}")))?;
 
+    if let Some(ua) = extract_antigravity_cli_user_agent(&req_headers) {
+        let needs_update = state.store.read().await.client_user_agent() != Some(ua.as_str());
+        if needs_update {
+            let mut s = state.store.write().await;
+            s.note_client_user_agent(&ua);
+        }
+    }
+
     let pre_insp = inspect_request(
         &path_and_query,
         &raw_body,
         state.config.context_guard_min_history_bytes,
     );
-    let is_usage_only = state.mode == PinnedMode::UsageOnly;
     let is_deep = state.mode == PinnedMode::DeepProbe;
     let is_warmup = state.mode == PinnedMode::Warmup;
-    let is_target_model = !is_usage_only
-        && pre_insp
-            .model
-            .as_deref()
-            .is_some_and(|m| m.eq_ignore_ascii_case(&state.model));
+    let is_target_model = pre_insp
+        .model
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case(&state.model));
     let forward_body = if is_deep && pre_insp.is_streaming_generation && is_target_model {
         inject_deep_probe_history(&raw_body)
-    } else if !is_usage_only
-        && is_target_model
+    } else if is_target_model
         && (pre_insp.is_streaming_generation || (is_warmup && pre_insp.is_generation))
     {
         strip_tools_from_probe_body(&raw_body)
@@ -1414,7 +1541,7 @@ async fn handle_pinned_passthrough(
                 snapshot.commit_logged().await;
             }
         }
-        if is_target_model || is_usage_only {
+        if is_target_model {
             state.telemetry.lock().await.http_error =
                 Some((status, String::from_utf8_lossy(&body_bytes).into_owned()));
         }
@@ -1441,7 +1568,6 @@ async fn handle_pinned_passthrough(
             let mut s = state.store.write().await;
             s.update_quota_buckets(&state.email, buckets, now);
             s.clear_verification_required(&state.email);
-            state.telemetry.lock().await.quota_captured = true;
         }
     } else if insp.is_available_models {
         if let Some(models) = extract_available_models(&body_bytes) {
@@ -1646,6 +1772,25 @@ async fn ensure_token(
     snap: &AccountSnapshot,
     force: bool,
 ) -> Result<String, ProxyError> {
+    ensure_account_token(
+        &state.store,
+        &state.http,
+        &state.config,
+        snap,
+        force,
+        state.allow_disk_save,
+    )
+    .await
+}
+
+async fn ensure_account_token(
+    store: &RwLock<AccountStore>,
+    http: &reqwest::Client,
+    config: &RuntimeConfig,
+    snap: &AccountSnapshot,
+    force: bool,
+    allow_disk_save: bool,
+) -> Result<String, ProxyError> {
     let now = now_unix();
     if !force && snap.expires_at_unix > now + 60 {
         return Ok(snap.access_token.clone());
@@ -1653,14 +1798,14 @@ async fn ensure_token(
     // Per-account lock: refreshes for different accounts proceed in parallel while
     // sibling requests on this account serialize.
     let acct_lock = {
-        let s = state.store.read().await;
+        let s = store.read().await;
         s.refresh_lock_for(&snap.email)
     };
     let _acct_guard = acct_lock.lock().await;
     // Double-check inside the lock: a sibling request may already have refreshed
     // this account's token while we waited for the mutex.
     if !force {
-        let s = state.store.read().await;
+        let s = store.read().await;
         if let Some(acc) = s
             .accounts()
             .iter()
@@ -1671,17 +1816,17 @@ async fn ensure_token(
         }
     }
     let (tok, exp) = refresh_access_token(
-        &state.http,
-        &state.config.oauth_token_url,
-        &state.config.oauth_client_id,
-        &state.config.oauth_client_secret,
+        http,
+        &config.oauth_token_url,
+        &config.oauth_client_id,
+        &config.oauth_client_secret,
         &snap.refresh_token,
     )
     .await?;
     let snapshot = {
-        let mut s = state.store.write().await;
+        let mut s = store.write().await;
         s.update_token(&snap.email, tok.clone(), exp);
-        state.allow_disk_save.then(|| s.snapshot_for_save())
+        allow_disk_save.then(|| s.snapshot_for_save())
     };
     if let Some(snapshot) = snapshot {
         snapshot.commit_logged().await;
@@ -1735,7 +1880,6 @@ impl PinnedTelemetry {
             quota_hit: self.quota_hit.clone(),
             context_loss_detail: self.context_loss_detail.clone(),
             http_error: self.http_error.clone(),
-            quota_captured: self.quota_captured,
             generation_succeeded: self.generation_succeeded,
         }
     }
@@ -1913,6 +2057,26 @@ mod tests {
     fn probe_prompt_carries_tail_check_nonce() {
         let prompt = build_short_probe_prompt("abc123def456");
         assert!(prompt.contains("TAIL_CHECK:abc123def456"));
+    }
+
+    #[test]
+    fn default_client_user_agent_matches_antigravity_cli_fingerprint() {
+        let ua = default_client_user_agent();
+        assert!(ua.starts_with("antigravity/cli/"), "unexpected ua: {ua}");
+        assert!(ua.contains("aidev_client;"));
+        assert!(ua.contains("os_type="));
+        assert!(ua.contains("arch="));
+        assert!(ua.contains("auth_method=consumer)"));
+
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::USER_AGENT,
+            http::HeaderValue::from_str(&ua).unwrap(),
+        );
+        assert_eq!(
+            extract_antigravity_cli_user_agent(&headers).as_deref(),
+            Some(ua.as_str())
+        );
     }
 
     #[tokio::test]

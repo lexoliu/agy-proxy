@@ -18,17 +18,17 @@ use tokio::sync::{Mutex, RwLock, watch};
 use crate::config::RuntimeConfig;
 use crate::detector::{
     ContextProfile, ContextWatermarkCache, QuotaScope, RequestInspection, SseEventScanner,
-    StreamVerdict, classify_quota_scope, evaluate_chunk_json, extract_available_models,
-    extract_candidate_text, extract_quota_buckets_from_summary, extract_usage_delta,
-    finalize_eof_verdict, inspect_request, is_account_disabled_http_error,
+    StreamVerdict, classify_quota_scope, evaluate_chunk_json, extract_antigravity_cli_user_agent,
+    extract_available_models, extract_candidate_text, extract_quota_buckets_from_summary,
+    extract_usage_delta, finalize_eof_verdict, inspect_request, is_account_disabled_http_error,
     is_account_verification_http_error, is_authoritative_catalog_request, is_disabled_model_entry,
     is_model_not_found_http_error, is_quota_http_error, normalize_model_id, parse_quota_cooldown,
 };
 use crate::error::ProxyError;
 use crate::oauth::refresh_access_token;
 use crate::probe::{
-    AccountWarmupReport, ProbeVerdict, WarmupVerdict, probe_and_update_account,
-    refresh_all_quotas_via_agy, warmup_account_five_hour_window,
+    AccountWarmupReport, ProbeVerdict, WarmupVerdict, probe_and_update_account, refresh_all_quotas,
+    warmup_account_five_hour_window,
 };
 use crate::replay::{
     extract_current_tier_from_load_code_assist, extract_project_from_load_code_assist,
@@ -623,7 +623,7 @@ async fn handle_status(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 async fn handle_refresh_quotas(State(state): State<AppState>) -> impl IntoResponse {
-    let warnings = refresh_all_quotas_via_agy(
+    let warnings = refresh_all_quotas(
         Arc::clone(&state.store),
         state.http.clone(),
         &state.config,
@@ -884,6 +884,21 @@ async fn handle_passthrough(
     );
     if let Some(ref mut prof) = inspection.context_profile {
         state.watermarks.read().await.apply_to_profile(prof);
+    }
+
+    if let Some(ua) = extract_antigravity_cli_user_agent(&req_headers) {
+        let needs_update = state.store.read().await.client_user_agent() != Some(ua.as_str());
+        if needs_update {
+            let snapshot = {
+                let mut store = state.store.write().await;
+                if store.note_client_user_agent(&ua) {
+                    snapshot_if_owning(&state, &store)
+                } else {
+                    None
+                }
+            };
+            commit_snapshot_if_owning(&state, snapshot).await;
+        }
     }
 
     if inspection.is_generation

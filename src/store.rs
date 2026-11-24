@@ -664,7 +664,7 @@ impl AccountRecord {
     /// Formats the latest upstream quota buckets observed for this account at `now`.
     pub fn quota_line_at(&self, now: u64) -> String {
         if self.quota_buckets.is_empty() {
-            return "quota: not yet observed via agy".to_owned();
+            return "quota: not yet observed".to_owned();
         }
         let items: Vec<String> = self
             .quota_buckets
@@ -856,6 +856,8 @@ pub struct StateFile {
     pub version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_user_agent: Option<String>,
     #[serde(default, skip_serializing_if = "AutoRefreshConfig::is_default")]
     pub auto_refresh: AutoRefreshConfig,
     #[serde(default)]
@@ -918,6 +920,7 @@ pub struct SelectionFailure {
 pub struct AccountStore {
     path: PathBuf,
     active_model: Option<String>,
+    client_user_agent: Option<String>,
     auto_refresh: AutoRefreshConfig,
     accounts: Vec<AccountRecord>,
     /// Per-account async mutexes serializing OAuth token refreshes (in-memory only,
@@ -1021,6 +1024,7 @@ impl AccountStore {
                 Ok(Self {
                     path,
                     active_model: state.active_model,
+                    client_user_agent: state.client_user_agent,
                     auto_refresh: state.auto_refresh,
                     accounts: state.accounts,
                     refresh_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -1031,6 +1035,7 @@ impl AccountStore {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self {
                 path,
                 active_model: None,
+                client_user_agent: None,
                 auto_refresh: AutoRefreshConfig::default(),
                 accounts: Vec::new(),
                 refresh_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -1046,6 +1051,7 @@ impl AccountStore {
         Self {
             path,
             active_model: None,
+            client_user_agent: None,
             auto_refresh: AutoRefreshConfig::default(),
             accounts,
             refresh_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -1067,6 +1073,22 @@ impl AccountStore {
 
     pub fn active_model(&self) -> Option<&str> {
         self.active_model.as_deref()
+    }
+
+    /// Returns the most recently observed Antigravity CLI `User-Agent` fingerprint, if any.
+    pub fn client_user_agent(&self) -> Option<&str> {
+        self.client_user_agent.as_deref()
+    }
+
+    /// Records the latest Antigravity CLI `User-Agent` observed from live traffic,
+    /// returning `true` when the persisted fingerprint changed.
+    pub fn note_client_user_agent(&mut self, ua: &str) -> bool {
+        let trimmed = ua.trim();
+        if trimmed.is_empty() || self.client_user_agent.as_deref() == Some(trimmed) {
+            return false;
+        }
+        self.client_user_agent = Some(trimmed.to_owned());
+        true
     }
 
     pub fn auto_refresh(&self) -> &AutoRefreshConfig {
@@ -1205,6 +1227,7 @@ impl AccountStore {
             state: StateFile {
                 version: 1,
                 active_model: self.active_model.clone(),
+                client_user_agent: self.client_user_agent.clone(),
                 auto_refresh: self.auto_refresh.clone(),
                 accounts: self.accounts.clone(),
             },
@@ -3424,6 +3447,31 @@ mod tests {
         snap4.commit().await.unwrap();
         let reloaded_final = AccountStore::load(path).await.unwrap();
         assert_eq!(reloaded_final.accounts()[0].access_token, "tok-gen-3");
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn client_user_agent_persists_across_save_and_load() {
+        let dir = std::env::temp_dir().join(format!("agy_store_ua_{}", uuid::Uuid::new_v4()));
+        let path = dir.join("accounts.json");
+        let mut store = AccountStore::new(path.clone(), vec![dummy_account("a@example.com")]);
+        assert_eq!(store.client_user_agent(), None);
+        assert!(!store.note_client_user_agent("   "));
+
+        let ua1 = "antigravity/cli/1.5.16 (aidev_client; os_type=darwin; arch=arm64; cl=1028571191; auth_method=consumer)";
+        assert!(store.note_client_user_agent(ua1));
+        assert!(!store.note_client_user_agent(ua1));
+        store.save().await.unwrap();
+
+        let reloaded = AccountStore::load(path.clone()).await.unwrap();
+        assert_eq!(reloaded.client_user_agent(), Some(ua1));
+
+        let ua2 = "antigravity/cli/1.5.17 (aidev_client; os_type=darwin; arch=arm64; cl=1029000000; auth_method=consumer)";
+        assert!(store.note_client_user_agent(ua2));
+        store.save().await.unwrap();
+        let reloaded2 = AccountStore::load(path).await.unwrap();
+        assert_eq!(reloaded2.client_user_agent(), Some(ua2));
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
