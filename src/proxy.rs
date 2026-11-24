@@ -37,7 +37,8 @@ use crate::replay::{
 };
 use crate::store::{
     AccountRecord, AccountSnapshot, AccountStore, AutoRefreshConfig, DisableKind,
-    FiveHourWindowState, QuotaBucket, UsageDelta, UsageTotals, model_quota_group, now_unix,
+    FiveHourWindowState, PersistSnapshot, QuotaBucket, UsageDelta, UsageTotals, model_quota_group,
+    now_unix,
 };
 
 const MAX_INCOMING_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -202,6 +203,7 @@ struct AccountStatusItem {
 /// Builds the Axum router with proxy control routes and catch-all upstream passthrough.
 pub fn build_router(state: AppState) -> Router {
     Router::new()
+        .route("/_proxy/health", get(handle_health))
         .route("/_proxy/status", get(handle_status))
         .route("/_proxy/restart", post(handle_restart))
         .route(
@@ -278,7 +280,7 @@ async fn handle_set_auto_refresh(
     State(state): State<AppState>,
     axum::Json(body): axum::Json<AutoRefreshUpdateBody>,
 ) -> Result<impl IntoResponse, ProxyError> {
-    let updated = {
+    let (updated, snapshot) = {
         let mut store = state.store.write().await;
         let cfg = store.update_auto_refresh(
             body.enabled,
@@ -286,9 +288,10 @@ async fn handle_set_auto_refresh(
             body.gemini_model,
             body.third_party_model,
         )?;
-        save_store_if_owning(&state, &store).await;
-        cfg
+        let snapshot = snapshot_if_owning(&state, &store);
+        (cfg, snapshot)
     };
+    commit_snapshot_if_owning(&state, snapshot).await;
     tracing::info!(
         enabled = updated.enabled,
         groups = ?updated.groups,
@@ -429,16 +432,18 @@ async fn trigger_auto_refresh_after_real_request(
     model: Option<&str>,
 ) {
     let now = now_unix();
-    let should_spawn = {
+    let (should_spawn, snapshot) = {
         let mut store = state.store.write().await;
         let changed = model.is_some_and(|m| {
             store.note_five_hour_activity(served_email, model_quota_group(m), now)
         });
-        if changed {
-            save_store_if_owning(state, &store).await;
-        }
+        let snapshot = if changed {
+            snapshot_if_owning(state, &store)
+        } else {
+            None
+        };
         let cfg = store.auto_refresh();
-        if !cfg.enabled {
+        let should_spawn = if !cfg.enabled {
             false
         } else {
             let backoff = state.auto_refresh_backoff.read().await;
@@ -450,8 +455,10 @@ async fn trigger_auto_refresh_after_real_request(
                         .get(&(c.email, c.group))
                         .is_none_or(|&until| until <= now)
                 })
-        }
+        };
+        (should_spawn, snapshot)
     };
+    commit_snapshot_if_owning(state, snapshot).await;
     if !should_spawn || state.control.is_draining() {
         return;
     }
@@ -513,14 +520,17 @@ pub async fn run_recovery_verifier_once(state: &AppState) {
         return;
     }
     let now = now_unix();
-    let pending = {
+    let (pending, snapshot) = {
         let mut store = state.store.write().await;
         let list = store.accounts_pending_recovery_at(now);
-        if !list.is_empty() {
-            save_store_if_owning(state, &store).await;
-        }
-        list
+        let snapshot = if !list.is_empty() {
+            snapshot_if_owning(state, &store)
+        } else {
+            None
+        };
+        (list, snapshot)
     };
+    commit_snapshot_if_owning(state, snapshot).await;
     for snap in pending {
         if state.control.is_draining() {
             break;
@@ -598,6 +608,16 @@ async fn build_status_json(state: &AppState, refresh_warnings: Vec<String>) -> s
     })
 }
 
+/// Lock-free liveness/readiness endpoint touching only process atomics so probes
+/// stay responsive under heavy account-store traffic.
+async fn handle_health(State(state): State<AppState>) -> impl IntoResponse {
+    axum::Json(json!({
+        "ok": true,
+        "pid": std::process::id(),
+        "draining": state.control.is_draining(),
+    }))
+}
+
 async fn handle_status(State(state): State<AppState>) -> impl IntoResponse {
     axum::Json(build_status_json(&state, Vec::new()).await)
 }
@@ -624,10 +644,8 @@ async fn handle_restart(State(state): State<AppState>) -> Result<impl IntoRespon
             "grace_secs": state.control.shutdown_grace_secs(),
         })));
     }
-    {
-        let store = state.store.read().await;
-        store.save_logged().await;
-    }
+    let snapshot = state.store.read().await.snapshot_for_save();
+    snapshot.commit_logged().await;
     let draining_requests = state.control.active_count();
     let old_pid = std::process::id();
     let control = state.control.clone();
@@ -656,11 +674,13 @@ async fn handle_enable(
     Path(target): Path<String>,
     Query(q): Query<EnableQuery>,
 ) -> Result<impl IntoResponse, ProxyError> {
-    let mut store = state.store.write().await;
-    let email = store.enable_account(&target, q.clear_cooldowns)?;
-    if !state.control.skips_disk_save() {
-        store.save().await?;
-    }
+    let (email, snapshot) = {
+        let mut store = state.store.write().await;
+        let email = store.enable_account(&target, q.clear_cooldowns)?;
+        let snapshot = snapshot_if_owning(&state, &store);
+        (email, snapshot)
+    };
+    try_commit_snapshot_if_owning(&state, snapshot).await?;
     tracing::info!(%email, clear_cooldowns = q.clear_cooldowns, "re-enabled account via control API");
     Ok(axum::Json(json!({ "ok": true, "email": email })))
 }
@@ -670,17 +690,19 @@ async fn handle_disable(
     Path(target): Path<String>,
     axum::Json(body): axum::Json<DisableBody>,
 ) -> Result<impl IntoResponse, ProxyError> {
-    let mut store = state.store.write().await;
-    let email = store.disable_account(
-        &target,
-        DisableKind::Manual,
-        Duration::from_secs(body.seconds),
-        body.reason.clone(),
-        now_unix(),
-    )?;
-    if !state.control.skips_disk_save() {
-        store.save().await?;
-    }
+    let (email, snapshot) = {
+        let mut store = state.store.write().await;
+        let email = store.disable_account(
+            &target,
+            DisableKind::Manual,
+            Duration::from_secs(body.seconds),
+            body.reason.clone(),
+            now_unix(),
+        )?;
+        let snapshot = snapshot_if_owning(&state, &store);
+        (email, snapshot)
+    };
+    try_commit_snapshot_if_owning(&state, snapshot).await?;
     tracing::warn!(%email, seconds = body.seconds, reason = %body.reason, "disabled account via control API");
     Ok(axum::Json(json!({ "ok": true, "email": email })))
 }
@@ -691,12 +713,14 @@ async fn handle_upsert_account(
 ) -> Result<impl IntoResponse, ProxyError> {
     let email = record.email.clone();
     let project_id = record.project_id.clone();
-    let mut store = state.store.write().await;
-    let index = store.upsert_account(record);
-    if !state.control.skips_disk_save() {
-        store.save().await?;
-    }
-    let state_path = store.path().display().to_string();
+    let (index, state_path, snapshot) = {
+        let mut store = state.store.write().await;
+        let index = store.upsert_account(record);
+        let state_path = store.path().display().to_string();
+        let snapshot = snapshot_if_owning(&state, &store);
+        (index, state_path, snapshot)
+    };
+    try_commit_snapshot_if_owning(&state, snapshot).await?;
     tracing::info!(index, %email, %project_id, "upserted account via control API");
     Ok(axum::Json(json!({
         "ok": true,
@@ -711,12 +735,14 @@ async fn handle_promote(
     State(state): State<AppState>,
     Path(target): Path<String>,
 ) -> Result<impl IntoResponse, ProxyError> {
-    let mut store = state.store.write().await;
-    let email = store.promote_account(&target)?;
-    if !state.control.skips_disk_save() {
-        store.save().await?;
-    }
-    let state_path = store.path().display().to_string();
+    let (email, state_path, snapshot) = {
+        let mut store = state.store.write().await;
+        let email = store.promote_account(&target)?;
+        let state_path = store.path().display().to_string();
+        let snapshot = snapshot_if_owning(&state, &store);
+        (email, state_path, snapshot)
+    };
+    try_commit_snapshot_if_owning(&state, snapshot).await?;
     tracing::info!(%email, "promoted account to priority [0] via control API");
     Ok(axum::Json(json!({
         "ok": true,
@@ -729,12 +755,14 @@ async fn handle_remove(
     State(state): State<AppState>,
     Path(target): Path<String>,
 ) -> Result<impl IntoResponse, ProxyError> {
-    let mut store = state.store.write().await;
-    let email = store.remove_account(&target)?;
-    if !state.control.skips_disk_save() {
-        store.save().await?;
-    }
-    let state_path = store.path().display().to_string();
+    let (email, state_path, snapshot) = {
+        let mut store = state.store.write().await;
+        let email = store.remove_account(&target)?;
+        let state_path = store.path().display().to_string();
+        let snapshot = snapshot_if_owning(&state, &store);
+        (email, state_path, snapshot)
+    };
+    try_commit_snapshot_if_owning(&state, snapshot).await?;
     tracing::info!(%email, "removed account via control API");
     Ok(axum::Json(json!({
         "ok": true,
@@ -861,10 +889,15 @@ async fn handle_passthrough(
     if inspection.is_generation
         && let Some(ref model) = inspection.model
     {
-        let mut store = state.store.write().await;
-        if store.note_active_model(model, inspection.is_streaming_generation) {
-            save_store_if_owning(&state, &store).await;
-        }
+        let snapshot = {
+            let mut store = state.store.write().await;
+            if store.note_active_model(model, inspection.is_streaming_generation) {
+                snapshot_if_owning(&state, &store)
+            } else {
+                None
+            }
+        };
+        commit_snapshot_if_owning(&state, snapshot).await;
     }
 
     let mut ctx = PassthroughCtx {
@@ -1381,48 +1414,57 @@ async fn execute_passthrough_loop(
                 let project = extract_project_from_load_code_assist(&resp_bytes);
                 let tier = extract_current_tier_from_load_code_assist(&resp_bytes);
                 if verif.is_some() || project.is_some() || tier.is_some() {
-                    let mut store = ctx.state.store.write().await;
-                    let mut changed = false;
-                    if let Some(project_id) = project {
-                        changed |= store.update_project(&snap.email, project_id);
-                    }
-                    if let Some(t) = tier {
-                        changed |= store.update_account_tier(&snap.email, &t);
-                    }
-                    if let Some(reason) = verif {
-                        let _ = store.disable_account(
-                            &snap.email,
-                            DisableKind::VerificationRequired,
-                            Duration::ZERO,
-                            reason,
-                            now_unix(),
-                        );
-                        changed = true;
-                    }
-                    if changed {
-                        save_store_if_owning(&ctx.state, &store).await;
-                    }
+                    let snapshot = {
+                        let mut store = ctx.state.store.write().await;
+                        let mut changed = false;
+                        if let Some(project_id) = project {
+                            changed |= store.update_project(&snap.email, project_id);
+                        }
+                        if let Some(t) = tier {
+                            changed |= store.update_account_tier(&snap.email, &t);
+                        }
+                        if let Some(reason) = verif {
+                            let _ = store.disable_account(
+                                &snap.email,
+                                DisableKind::VerificationRequired,
+                                Duration::ZERO,
+                                reason,
+                                now_unix(),
+                            );
+                            changed = true;
+                        }
+                        if changed {
+                            snapshot_if_owning(&ctx.state, &store)
+                        } else {
+                            None
+                        }
+                    };
+                    commit_snapshot_if_owning(&ctx.state, snapshot).await;
                 }
             }
 
             if ctx.inspection.is_available_models {
                 let authoritative = is_authoritative_catalog_request(&ctx.req_headers);
                 let raw_catalog = serde_json::from_slice::<serde_json::Value>(&resp_bytes).ok();
-                let synthesized = {
+                let (synthesized, snapshot) = {
                     let mut store = ctx.state.store.write().await;
-                    if let Some(models) = extract_available_models(&resp_bytes) {
+                    let snapshot = if let Some(models) = extract_available_models(&resp_bytes) {
                         store.update_model_catalog(&snap.email, models, raw_catalog, authoritative);
-                        save_store_if_owning(&ctx.state, &store).await;
-                    }
+                        snapshot_if_owning(&ctx.state, &store)
+                    } else {
+                        None
+                    };
                     // The serving account's fresh capture is already visible in
                     // `accounts()`, so the union covers every non-banned tier.
-                    synthesize_union_catalog_response(
+                    let synthesized = synthesize_union_catalog_response(
                         &resp_bytes,
                         store.accounts(),
                         authoritative,
                         now,
-                    )
+                    );
+                    (synthesized, snapshot)
                 };
+                commit_snapshot_if_owning(&ctx.state, snapshot).await;
                 if let Some(union_body) = synthesized {
                     resp_bytes = union_body;
                 }
@@ -1431,13 +1473,13 @@ async fn execute_passthrough_loop(
             if ctx.inspection.is_quota_summary
                 && let Some(buckets) = extract_quota_buckets_from_summary(&resp_bytes, now_unix())
             {
-                let should_hop = {
+                let (should_hop, snapshot) = {
                     let check_now = now_unix();
                     let mut store = ctx.state.store.write().await;
                     store.update_quota_buckets(&snap.email, buckets, check_now);
                     store.clear_verification_required(&snap.email);
-                    save_store_if_owning(&ctx.state, &store).await;
-                    if let Some(ref m) = routing_model
+                    let snapshot = snapshot_if_owning(&ctx.state, &store);
+                    let should_hop = if let Some(ref m) = routing_model
                         && !store.is_account_eligible(&snap.email, Some(m), check_now)
                     {
                         let mut next_excluded = ctx.excluded.clone();
@@ -1445,8 +1487,10 @@ async fn execute_passthrough_loop(
                         store.has_eligible_for(Some(m), &next_excluded, check_now)
                     } else {
                         false
-                    }
+                    };
+                    (should_hop, snapshot)
                 };
+                commit_snapshot_if_owning(&ctx.state, snapshot).await;
                 if should_hop {
                     tracing::info!(
                         account = %snap.email,
@@ -1556,11 +1600,12 @@ async fn execute_passthrough_loop(
                 model = %m,
                 "upstream 404 NOT_FOUND; marking model unsupported on this account and failing over"
             );
-            {
+            let snapshot = {
                 let mut store = ctx.state.store.write().await;
                 store.mark_model_unsupported(&snap.email, m);
-                save_store_if_owning(&ctx.state, &store).await;
-            }
+                snapshot_if_owning(&ctx.state, &store)
+            };
+            commit_snapshot_if_owning(&ctx.state, snapshot).await;
             ctx.excluded.insert(snap.email);
             sleep_jitter(ctx.state.config.failover_jitter).await;
             continue;
@@ -1637,11 +1682,14 @@ async fn ensure_fresh_token(
     )
     .await?;
 
-    let mut store = state.store.write().await;
-    store.update_token(&snap.email, new_token.clone(), new_exp);
+    let snapshot = {
+        let mut store = state.store.write().await;
+        store.update_token(&snap.email, new_token.clone(), new_exp);
+        snapshot_if_owning(state, &store)
+    };
     // A local disk failure must not masquerade as an OAuth rejection: it logs a
     // warning and the fresh token still serves the request.
-    save_store_if_owning(state, &store).await;
+    commit_snapshot_if_owning(state, snapshot).await;
     Ok(new_token)
 }
 
@@ -1651,15 +1699,34 @@ async fn mark_global_cooldown_and_save(
     duration: Duration,
     reason: String,
 ) {
-    let mut store = state.store.write().await;
-    store.mark_global_cooldown(email, duration, reason, now_unix());
-    save_store_if_owning(state, &store).await;
+    let snapshot = {
+        let mut store = state.store.write().await;
+        store.mark_global_cooldown(email, duration, reason, now_unix());
+        snapshot_if_owning(state, &store)
+    };
+    commit_snapshot_if_owning(state, snapshot).await;
 }
 
-async fn save_store_if_owning(state: &AppState, store: &AccountStore) {
-    if !state.control.skips_disk_save() {
-        store.save_logged().await;
+fn snapshot_if_owning(state: &AppState, store: &AccountStore) -> Option<PersistSnapshot> {
+    (!state.control.skips_disk_save()).then(|| store.snapshot_for_save())
+}
+
+async fn commit_snapshot_if_owning(state: &AppState, snapshot: Option<PersistSnapshot>) {
+    if let Some(snap) = snapshot {
+        let control = &state.control;
+        snap.commit_logged_if(|| !control.skips_disk_save()).await;
     }
+}
+
+async fn try_commit_snapshot_if_owning(
+    state: &AppState,
+    snapshot: Option<PersistSnapshot>,
+) -> Result<(), ProxyError> {
+    if let Some(snap) = snapshot {
+        let control = &state.control;
+        snap.commit_if(|| !control.skips_disk_save()).await?;
+    }
+    Ok(())
 }
 
 async fn persist_usage(
@@ -1670,11 +1737,12 @@ async fn persist_usage(
     delta: &UsageDelta,
 ) {
     let now = now_unix();
-    {
+    let snapshot = {
         let mut store = state.store.write().await;
         store.record_usage(email, model, delta, now);
-        save_store_if_owning(state, &store).await;
-    }
+        snapshot_if_owning(state, &store)
+    };
+    commit_snapshot_if_owning(state, snapshot).await;
     if delta.prompt_tokens > 0
         && let Some(prof) = context_profile
     {
@@ -1702,24 +1770,27 @@ async fn record_quota_cooldown(
         %reason,
         "account quota/capacity exhausted; cooling down until reset and switching fill-first account"
     );
-    let mut store = state.store.write().await;
-    let now = now_unix();
-    match scope {
-        QuotaScope::Model => {
-            if let Some(m) = model {
-                store.mark_model_cooldown(email, m, cooldown, reason, now);
-            } else {
+    let snapshot = {
+        let mut store = state.store.write().await;
+        let now = now_unix();
+        match scope {
+            QuotaScope::Model => {
+                if let Some(m) = model {
+                    store.mark_model_cooldown(email, m, cooldown, reason, now);
+                } else {
+                    store.mark_global_cooldown(email, cooldown, reason, now);
+                }
+            }
+            QuotaScope::Group(g) => {
+                store.mark_group_cooldown(email, g, cooldown, reason, now);
+            }
+            QuotaScope::Global => {
                 store.mark_global_cooldown(email, cooldown, reason, now);
             }
         }
-        QuotaScope::Group(g) => {
-            store.mark_group_cooldown(email, g, cooldown, reason, now);
-        }
-        QuotaScope::Global => {
-            store.mark_global_cooldown(email, cooldown, reason, now);
-        }
-    }
-    save_store_if_owning(state, &store).await;
+        snapshot_if_owning(state, &store)
+    };
+    commit_snapshot_if_owning(state, snapshot).await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1772,9 +1843,12 @@ async fn disable_entire_account(
         %reason,
         "DISABLING ENTIRE ACCOUNT temporarily and replaying request on next account"
     );
-    let mut store = state.store.write().await;
-    let _ = store.disable_account(email, kind, cooldown, reason, now_unix());
-    save_store_if_owning(state, &store).await;
+    let snapshot = {
+        let mut store = state.store.write().await;
+        let _ = store.disable_account(email, kind, cooldown, reason, now_unix());
+        snapshot_if_owning(state, &store)
+    };
+    commit_snapshot_if_owning(state, snapshot).await;
 }
 
 fn jitter_duration(base: Duration) -> Duration {
@@ -2311,5 +2385,82 @@ mod tests {
 
         let without_tier = serde_json::to_value(item(None)).expect("status item serializes");
         assert!(without_tier.get("account_tier").is_none());
+    }
+
+    /// `GET /_proxy/health` must answer without acquiring `state.store`, so
+    /// readiness probes stay responsive even while a writer holds the store lock.
+    #[tokio::test]
+    async fn health_endpoint_responds_while_store_write_lock_is_held() {
+        let dir = std::env::temp_dir().join(format!("agy_proxy_health_{}", uuid::Uuid::new_v4()));
+        let store = Arc::new(RwLock::new(AccountStore::new(
+            dir.join("accounts.json"),
+            Vec::new(),
+        )));
+        let (control, _rx) = ControlHandles::new();
+        let state = AppState {
+            store: Arc::clone(&store),
+            watermarks: Arc::new(RwLock::new(ContextWatermarkCache::default())),
+            auto_refresh_lock: Arc::new(Mutex::new(())),
+            auto_refresh_backoff: Arc::new(RwLock::new(HashMap::new())),
+            http: reqwest::Client::new(),
+            config: RuntimeConfig {
+                upstream_base: "http://127.0.0.1:1".to_owned(),
+                oauth_token_url: "http://127.0.0.1:1/token".to_owned(),
+                agy_bin: "agy".to_owned(),
+                context_loss_cooldown: Duration::from_secs(60),
+                default_quota_cooldown: Duration::from_secs(60),
+                context_guard_min_history_bytes: 0,
+                same_account_429_retries: 0,
+                same_account_429_backoff: Duration::ZERO,
+                failover_jitter: Duration::ZERO,
+                auto_refresh_jitter: Duration::ZERO,
+                network_retry_max: Duration::ZERO,
+                network_retry_interval: Duration::ZERO,
+                oauth_client_id: String::new(),
+                oauth_client_secret: String::new(),
+            },
+            control: control.clone(),
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let _write_guard = store.write().await;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .expect("client");
+
+        let resp = client
+            .get(format!("http://{addr}/_proxy/health"))
+            .send()
+            .await
+            .expect("health must answer while store write lock is held");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.expect("health json");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["pid"], std::process::id());
+        assert_eq!(body["draining"], false);
+
+        control.request_shutdown(ShutdownMode::Stop);
+        let resp_draining = client
+            .get(format!("http://{addr}/_proxy/health"))
+            .send()
+            .await
+            .expect("health must answer while draining and store write lock is held");
+        assert_eq!(resp_draining.status(), StatusCode::OK);
+        let body_draining: serde_json::Value = resp_draining.json().await.expect("health json");
+        assert_eq!(body_draining["ok"], true);
+        assert_eq!(body_draining["draining"], true);
+
+        drop(_write_guard);
+        server.abort();
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }
