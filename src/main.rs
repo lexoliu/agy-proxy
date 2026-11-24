@@ -383,7 +383,7 @@ async fn run() -> Result<(), ProxyError> {
         Command::Restart { proxy_url } => {
             let base = proxy_url.trim_end_matches('/');
             let restart_url = format!("{base}/_proxy/restart");
-            let status_url = format!("{base}/_proxy/status");
+            let health_url = format!("{base}/_proxy/health");
             let resp = http
                 .post(&restart_url)
                 .timeout(Duration::from_secs(5))
@@ -411,7 +411,7 @@ async fn run() -> Result<(), ProxyError> {
             // An idle process relaunches quickly — 15s covers launchd's default 10s
             // ThrottleInterval for jobs that ran under 10s. A draining process can
             // hold the listener for its full shutdown grace before the replacement
-            // binds and answers `/_proxy/status`.
+            // binds and answers `/_proxy/health`.
             let readiness_budget = if draining_reqs == 0 {
                 Duration::from_secs(15)
             } else {
@@ -422,8 +422,8 @@ async fn run() -> Result<(), ProxyError> {
             while Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 if let Ok(r) = http
-                    .get(&status_url)
-                    .timeout(Duration::from_secs(1))
+                    .get(&health_url)
+                    .timeout(Duration::from_secs(2))
                     .send()
                     .await
                     && r.status().is_success()
@@ -441,7 +441,7 @@ async fn run() -> Result<(), ProxyError> {
                 ),
                 None => {
                     return Err(ProxyError::Control(format!(
-                        "triggered restart on old_pid={old_pid}, but replacement did not answer on {status_url} within {}s (supervised={supervised})",
+                        "triggered restart on old_pid={old_pid}, but replacement did not answer on {health_url} within {}s (supervised={supervised})",
                         readiness_budget.as_secs()
                     )));
                 }
@@ -1181,10 +1181,8 @@ async fn run_serve_with_graceful_shutdown(
             grace_secs = grace_timeout.as_secs(),
             "initiating graceful shutdown; stopping new accepts and draining in-flight requests"
         );
-        {
-            let store = state_for_signal.store.read().await;
-            store.save_logged().await;
-        }
+        let snap = state_for_signal.store.read().await.snapshot_for_save();
+        snap.commit_logged().await;
         state_for_signal.control.request_shutdown(mode);
         let _ = graceful_tx.send(());
 
@@ -1232,8 +1230,8 @@ async fn run_serve_with_graceful_shutdown(
     // supervisor only launches the replacement after this process exits), so it
     // persists every mutation observed while draining right before exiting 0.
     if mode == ShutdownMode::Stop || state.control.is_supervised() {
-        let store = state.store.read().await;
-        store.save_logged().await;
+        let snap = state.store.read().await.snapshot_for_save();
+        snap.commit_logged().await;
     }
     tracing::info!(?mode, "agy-proxy exited cleanly");
     Ok(())

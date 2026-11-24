@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -922,9 +924,92 @@ pub struct AccountStore {
     /// keyed by lowercased email) shared by proxy and probe refresh paths.
     refresh_locks:
         std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
-    /// Serializes `save` so the serialized snapshot stays ordered with the atomic
-    /// rename on disk when concurrent callers persist overlapping mutations.
-    save_lock: tokio::sync::Mutex<()>,
+    /// Monotonic generation bumped on every captured persistence snapshot so
+    /// saves run after releasing the outer `RwLock` never overwrite newer commits.
+    save_generation: AtomicU64,
+    /// Serializes disk persistence and tracks the highest committed generation.
+    save_gate: Arc<tokio::sync::Mutex<u64>>,
+}
+
+/// Detached point-in-time snapshot of [`AccountStore`] ready to serialize and
+/// atomically rename to disk after the outer `RwLock` guard is released.
+#[derive(Debug)]
+pub struct PersistSnapshot {
+    path: PathBuf,
+    generation: u64,
+    state: StateFile,
+    save_gate: Arc<tokio::sync::Mutex<u64>>,
+}
+
+impl PersistSnapshot {
+    /// Atomically writes this snapshot to disk unless a newer generation was
+    /// already committed, running JSON serialization on a blocking worker thread.
+    pub async fn commit(self) -> Result<(), ProxyError> {
+        self.commit_if(|| true).await
+    }
+
+    /// Atomically writes this snapshot to disk when `should_write()` still
+    /// holds under the persistence gate (e.g. the process still owns `accounts.json`).
+    pub async fn commit_if(self, should_write: impl FnOnce() -> bool) -> Result<(), ProxyError> {
+        let mut last_committed = self.save_gate.lock().await;
+        if !should_write() || self.generation <= *last_committed {
+            return Ok(());
+        }
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent).await?;
+        }
+        let state = self.state;
+        let data = tokio::task::spawn_blocking(move || {
+            let mut buf = serde_json::to_vec_pretty(&state)?;
+            buf.push(b'\n');
+            Ok::<Vec<u8>, ProxyError>(buf)
+        })
+        .await
+        .map_err(|err| ProxyError::Io(std::io::Error::other(err.to_string())))??;
+
+        let name = self
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "accounts.json".to_owned());
+        let tmp = self.path.with_file_name(format!(
+            "{}.{}.{}.tmp",
+            name,
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let outcome = async {
+            fs::write(&tmp, &data).await?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let perm = std::fs::Permissions::from_mode(0o600);
+                fs::set_permissions(&tmp, perm).await?;
+            }
+            fs::rename(&tmp, &self.path).await
+        }
+        .await;
+        if let Err(err) = outcome {
+            let _ = fs::remove_file(&tmp).await;
+            return Err(err.into());
+        }
+        *last_committed = self.generation;
+        Ok(())
+    }
+
+    /// Persists this snapshot atomically, logging a `tracing::warn!` on I/O failure.
+    pub async fn commit_logged(self) {
+        self.commit_logged_if(|| true).await;
+    }
+
+    /// Persists this snapshot when `should_write()` still holds under the gate,
+    /// logging a `tracing::warn!` on I/O failure instead of failing the caller.
+    pub async fn commit_logged_if(self, should_write: impl FnOnce() -> bool) {
+        let path = self.path.clone();
+        if let Err(err) = self.commit_if(should_write).await {
+            tracing::warn!(path = %path.display(), %err, "failed persisting account store to disk");
+        }
+    }
 }
 
 impl AccountStore {
@@ -939,7 +1024,8 @@ impl AccountStore {
                     auto_refresh: state.auto_refresh,
                     accounts: state.accounts,
                     refresh_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
-                    save_lock: tokio::sync::Mutex::new(()),
+                    save_generation: AtomicU64::new(0),
+                    save_gate: Arc::new(tokio::sync::Mutex::new(0)),
                 })
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self {
@@ -948,7 +1034,8 @@ impl AccountStore {
                 auto_refresh: AutoRefreshConfig::default(),
                 accounts: Vec::new(),
                 refresh_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
-                save_lock: tokio::sync::Mutex::new(()),
+                save_generation: AtomicU64::new(0),
+                save_gate: Arc::new(tokio::sync::Mutex::new(0)),
             }),
             Err(err) => Err(ProxyError::Io(err)),
         }
@@ -962,7 +1049,8 @@ impl AccountStore {
             auto_refresh: AutoRefreshConfig::default(),
             accounts,
             refresh_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
-            save_lock: tokio::sync::Mutex::new(()),
+            save_generation: AtomicU64::new(0),
+            save_gate: Arc::new(tokio::sync::Mutex::new(0)),
         }
     }
 
@@ -1107,59 +1195,31 @@ impl AccountStore {
         &self.accounts
     }
 
-    /// Atomically writes the current state to disk with restrictive permissions (`0600` on Unix).
-    ///
-    /// `save_lock` is held before serializing so each saved snapshot is ordered with
-    /// its rename on disk; every attempt writes a unique sibling temp file that is
-    /// removed again when any step before the atomic rename fails.
-    pub async fn save(&self) -> Result<(), ProxyError> {
-        let _guard = self.save_lock.lock().await;
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent).await?;
+    /// Captures a detached snapshot with a monotonic generation so callers can
+    /// release `RwLock<AccountStore>` before serializing and writing to disk.
+    pub fn snapshot_for_save(&self) -> PersistSnapshot {
+        let generation = self.save_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        PersistSnapshot {
+            path: self.path.clone(),
+            generation,
+            state: StateFile {
+                version: 1,
+                active_model: self.active_model.clone(),
+                auto_refresh: self.auto_refresh.clone(),
+                accounts: self.accounts.clone(),
+            },
+            save_gate: Arc::clone(&self.save_gate),
         }
-        let state = StateFile {
-            version: 1,
-            active_model: self.active_model.clone(),
-            auto_refresh: self.auto_refresh.clone(),
-            accounts: self.accounts.clone(),
-        };
-        let mut data = serde_json::to_vec_pretty(&state)?;
-        data.push(b'\n');
+    }
 
-        let name = self
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "accounts.json".to_owned());
-        let tmp = self.path.with_file_name(format!(
-            "{}.{}.{}.tmp",
-            name,
-            std::process::id(),
-            uuid::Uuid::new_v4().simple()
-        ));
-        let outcome = async {
-            fs::write(&tmp, &data).await?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let perm = std::fs::Permissions::from_mode(0o600);
-                fs::set_permissions(&tmp, perm).await?;
-            }
-            fs::rename(&tmp, &self.path).await
-        }
-        .await;
-        if let Err(err) = outcome {
-            let _ = fs::remove_file(&tmp).await;
-            return Err(err.into());
-        }
-        Ok(())
+    /// Atomically writes the current state to disk with restrictive permissions (`0600` on Unix).
+    pub async fn save(&self) -> Result<(), ProxyError> {
+        self.snapshot_for_save().commit().await
     }
 
     /// Persists state atomically, logging a `tracing::warn!` on I/O failure instead of failing the caller.
     pub async fn save_logged(&self) {
-        if let Err(err) = self.save().await {
-            tracing::warn!(path = %self.path.display(), %err, "failed persisting account store to disk");
-        }
+        self.snapshot_for_save().commit_logged().await;
     }
 
     /// Picks the eligible account with the widest captured model catalog for
@@ -3328,6 +3388,42 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "state file permissions");
         }
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// Snapshots committed out of order after releasing the outer `RwLock` must
+    /// never overwrite a newer committed generation on disk.
+    #[tokio::test]
+    async fn out_of_order_snapshot_commits_preserve_latest_generation() {
+        let dir = std::env::temp_dir().join(format!("agy_store_order_{}", uuid::Uuid::new_v4()));
+        let path = dir.join("accounts.json");
+        let mut store = AccountStore::new(path.clone(), vec![dummy_account("a@example.com")]);
+
+        store.update_token("a@example.com", "tok-gen-1".to_owned(), u64::MAX - 1);
+        let snap1 = store.snapshot_for_save();
+
+        store.update_token("a@example.com", "tok-gen-2".to_owned(), u64::MAX);
+        let snap2 = store.snapshot_for_save();
+
+        // Newer snapshot commits first; older snapshot must skip without overwriting.
+        snap2.commit().await.unwrap();
+        snap1.commit().await.unwrap();
+
+        let reloaded = AccountStore::load(path.clone()).await.unwrap();
+        assert_eq!(reloaded.accounts()[0].access_token, "tok-gen-2");
+
+        // A skipped conditional commit must not advance the committed generation.
+        store.update_token("a@example.com", "tok-gen-3".to_owned(), u64::MAX);
+        let skipped = store.snapshot_for_save();
+        skipped.commit_if(|| false).await.unwrap();
+        let reloaded_still_2 = AccountStore::load(path.clone()).await.unwrap();
+        assert_eq!(reloaded_still_2.accounts()[0].access_token, "tok-gen-2");
+
+        let snap4 = store.snapshot_for_save();
+        snap4.commit().await.unwrap();
+        let reloaded_final = AccountStore::load(path).await.unwrap();
+        assert_eq!(reloaded_final.accounts()[0].access_token, "tok-gen-3");
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }

@@ -257,8 +257,8 @@ pub async fn refresh_all_quotas_via_agy(
         .await;
 
     if allow_disk_save {
-        let s = store.read().await;
-        s.save_logged().await;
+        let snap = store.read().await.snapshot_for_save();
+        snap.commit_logged().await;
     }
 
     results.into_iter().filter_map(Result::err).collect()
@@ -581,18 +581,21 @@ async fn run_single_probe(
     };
 
     if let Some(ban_reason) = tele.banned_reason {
-        let mut s = store.write().await;
-        let _ = s.disable_account(
-            &snap.email,
-            DisableKind::Banned,
-            Duration::ZERO,
-            ban_reason.clone(),
-            now,
-        );
-        if allow_disk_save {
-            s.save_logged().await;
+        let (status_after, snapshot) = {
+            let mut s = store.write().await;
+            let _ = s.disable_account(
+                &snap.email,
+                DisableKind::Banned,
+                Duration::ZERO,
+                ban_reason.clone(),
+                now,
+            );
+            let snapshot = allow_disk_save.then(|| s.snapshot_for_save());
+            (status_of(&s, &snap.email, now), snapshot)
+        };
+        if let Some(snapshot) = snapshot {
+            snapshot.commit_logged().await;
         }
-        let status_after = status_of(&s, &snap.email, now);
         return Ok(AccountProbeReport {
             email: snap.email,
             model,
@@ -614,18 +617,21 @@ async fn run_single_probe(
     }
 
     if let Some(verif_reason) = tele.verification_reason {
-        let mut s = store.write().await;
-        let _ = s.disable_account(
-            &snap.email,
-            DisableKind::VerificationRequired,
-            Duration::ZERO,
-            verif_reason.clone(),
-            now,
-        );
-        if allow_disk_save {
-            s.save_logged().await;
+        let (status_after, snapshot) = {
+            let mut s = store.write().await;
+            let _ = s.disable_account(
+                &snap.email,
+                DisableKind::VerificationRequired,
+                Duration::ZERO,
+                verif_reason.clone(),
+                now,
+            );
+            let snapshot = allow_disk_save.then(|| s.snapshot_for_save());
+            (status_of(&s, &snap.email, now), snapshot)
+        };
+        if let Some(snapshot) = snapshot {
+            snapshot.commit_logged().await;
         }
-        let status_after = status_of(&s, &snap.email, now);
         return Ok(AccountProbeReport {
             email: snap.email,
             model,
@@ -647,22 +653,25 @@ async fn run_single_probe(
     }
 
     if let Some((cooldown, scope, reason)) = tele.quota_hit {
-        let mut s = store.write().await;
-        match scope {
-            QuotaScope::Model => {
-                s.mark_model_cooldown(&snap.email, &model, cooldown, reason.clone(), now)
+        let (status_after, snapshot) = {
+            let mut s = store.write().await;
+            match scope {
+                QuotaScope::Model => {
+                    s.mark_model_cooldown(&snap.email, &model, cooldown, reason.clone(), now)
+                }
+                QuotaScope::Group(g) => {
+                    s.mark_group_cooldown(&snap.email, g, cooldown, reason.clone(), now)
+                }
+                QuotaScope::Global => {
+                    s.mark_global_cooldown(&snap.email, cooldown, reason.clone(), now)
+                }
             }
-            QuotaScope::Group(g) => {
-                s.mark_group_cooldown(&snap.email, g, cooldown, reason.clone(), now)
-            }
-            QuotaScope::Global => {
-                s.mark_global_cooldown(&snap.email, cooldown, reason.clone(), now)
-            }
+            let snapshot = allow_disk_save.then(|| s.snapshot_for_save());
+            (status_of(&s, &snap.email, now), snapshot)
+        };
+        if let Some(snapshot) = snapshot {
+            snapshot.commit_logged().await;
         }
-        if allow_disk_save {
-            s.save_logged().await;
-        }
-        let status_after = status_of(&s, &snap.email, now);
         return Ok(AccountProbeReport {
             email: snap.email,
             model,
@@ -757,18 +766,21 @@ async fn run_single_probe(
     let stderr_str = String::from_utf8_lossy(&cmd_out.stderr).into_owned();
     if !cmd_out.status.success() {
         if let Some(verif_reason) = extract_verification_from_agy_output(&stderr_str, &stdout_str) {
-            let mut s = store.write().await;
-            let _ = s.disable_account(
-                &snap.email,
-                DisableKind::VerificationRequired,
-                Duration::ZERO,
-                verif_reason.clone(),
-                now,
-            );
-            if allow_disk_save {
-                s.save_logged().await;
+            let (status_after, snapshot) = {
+                let mut s = store.write().await;
+                let _ = s.disable_account(
+                    &snap.email,
+                    DisableKind::VerificationRequired,
+                    Duration::ZERO,
+                    verif_reason.clone(),
+                    now,
+                );
+                let snapshot = allow_disk_save.then(|| s.snapshot_for_save());
+                (status_of(&s, &snap.email, now), snapshot)
+            };
+            if let Some(snapshot) = snapshot {
+                snapshot.commit_logged().await;
             }
-            let status_after = status_of(&s, &snap.email, now);
             return Ok(AccountProbeReport {
                 email: snap.email,
                 model,
@@ -935,16 +947,17 @@ async fn run_single_probe(
         }
     }
 
-    let status_after = {
+    let (status_after, snapshot) = {
         let mut s = store.write().await;
         // A passing probe clears recovery-pending/context-loss disables while
         // `mark_recovery_passed` preserves permanent bans and manual disables.
         s.mark_recovery_passed(&snap.email);
-        if allow_disk_save {
-            s.save_logged().await;
-        }
-        status_of(&s, &snap.email, now)
+        let snapshot = allow_disk_save.then(|| s.snapshot_for_save());
+        (status_of(&s, &snap.email, now), snapshot)
     };
+    if let Some(snapshot) = snapshot {
+        snapshot.commit_logged().await;
+    }
 
     Ok(AccountProbeReport {
         email: snap.email,
@@ -985,8 +998,8 @@ pub async fn warmup_account_five_hour_window(
     if needs_quota_precheck {
         let _ = refresh_single_account_quota(Arc::clone(&store), http.clone(), config, email).await;
         if allow_disk_save {
-            let s = store.read().await;
-            s.save_logged().await;
+            let snap = store.read().await.snapshot_for_save();
+            snap.commit_logged().await;
         }
     }
 
@@ -1117,16 +1130,19 @@ pub async fn warmup_account_five_hour_window(
     let now = now_unix();
 
     if let Some(ban_reason) = tele.banned_reason {
-        let mut s = store.write().await;
-        let _ = s.disable_account(
-            email,
-            DisableKind::Banned,
-            Duration::ZERO,
-            ban_reason.clone(),
-            now,
-        );
-        if allow_disk_save {
-            s.save_logged().await;
+        let snapshot = {
+            let mut s = store.write().await;
+            let _ = s.disable_account(
+                email,
+                DisableKind::Banned,
+                Duration::ZERO,
+                ban_reason.clone(),
+                now,
+            );
+            allow_disk_save.then(|| s.snapshot_for_save())
+        };
+        if let Some(snapshot) = snapshot {
+            snapshot.commit_logged().await;
         }
         return AccountWarmupReport {
             email: email.to_owned(),
@@ -1145,16 +1161,19 @@ pub async fn warmup_account_five_hour_window(
         .verification_reason
         .or_else(|| extract_verification_from_agy_output(&stderr_str, &stdout_str))
     {
-        let mut s = store.write().await;
-        let _ = s.disable_account(
-            email,
-            DisableKind::VerificationRequired,
-            Duration::ZERO,
-            verif_reason.clone(),
-            now,
-        );
-        if allow_disk_save {
-            s.save_logged().await;
+        let snapshot = {
+            let mut s = store.write().await;
+            let _ = s.disable_account(
+                email,
+                DisableKind::VerificationRequired,
+                Duration::ZERO,
+                verif_reason.clone(),
+                now,
+            );
+            allow_disk_save.then(|| s.snapshot_for_save())
+        };
+        if let Some(snapshot) = snapshot {
+            snapshot.commit_logged().await;
         }
         return AccountWarmupReport {
             email: email.to_owned(),
@@ -1168,14 +1187,21 @@ pub async fn warmup_account_five_hour_window(
     }
 
     if let Some((cooldown, scope, reason)) = tele.quota_hit {
-        let mut s = store.write().await;
-        match scope {
-            QuotaScope::Model => s.mark_model_cooldown(email, model, cooldown, reason.clone(), now),
-            QuotaScope::Group(g) => s.mark_group_cooldown(email, g, cooldown, reason.clone(), now),
-            QuotaScope::Global => s.mark_global_cooldown(email, cooldown, reason.clone(), now),
-        }
-        if allow_disk_save {
-            s.save_logged().await;
+        let snapshot = {
+            let mut s = store.write().await;
+            match scope {
+                QuotaScope::Model => {
+                    s.mark_model_cooldown(email, model, cooldown, reason.clone(), now)
+                }
+                QuotaScope::Group(g) => {
+                    s.mark_group_cooldown(email, g, cooldown, reason.clone(), now)
+                }
+                QuotaScope::Global => s.mark_global_cooldown(email, cooldown, reason.clone(), now),
+            }
+            allow_disk_save.then(|| s.snapshot_for_save())
+        };
+        if let Some(snapshot) = snapshot {
+            snapshot.commit_logged().await;
         }
         return AccountWarmupReport {
             email: email.to_owned(),
@@ -1222,23 +1248,23 @@ pub async fn warmup_account_five_hour_window(
         };
     }
 
-    {
+    let snapshot = {
         let mut s = store.write().await;
         s.mark_five_hour_window_started(email, group, now);
-        if allow_disk_save {
-            s.save_logged().await;
-        }
+        allow_disk_save.then(|| s.snapshot_for_save())
+    };
+    if let Some(snapshot) = snapshot {
+        snapshot.commit_logged().await;
     }
 
     // Fetch fresh `/usage` so quota_buckets immediately reflects the new pinned 5h reset timestamp.
     let _ = refresh_single_account_quota(Arc::clone(&store), http, config, email).await;
 
-    let reset_at_unix = {
+    let (reset_at_unix, snapshot) = {
         let s = store.read().await;
-        if allow_disk_save {
-            s.save_logged().await;
-        }
-        s.accounts()
+        let snapshot = allow_disk_save.then(|| s.snapshot_for_save());
+        let reset = s
+            .accounts()
             .iter()
             .find(|a| a.email.eq_ignore_ascii_case(email))
             .and_then(|a| {
@@ -1249,8 +1275,12 @@ pub async fn warmup_account_five_hour_window(
                         .find(|b| b.bucket_id == bucket_id)
                         .and_then(|b| b.reset_at_unix)
                 })
-            })
+            });
+        (reset, snapshot)
     };
+    if let Some(snapshot) = snapshot {
+        snapshot.commit_logged().await;
+    }
 
     AccountWarmupReport {
         email: email.to_owned(),
@@ -1375,10 +1405,13 @@ async fn handle_pinned_passthrough(
         if is_model_not_found_http_error(status, &body_bytes, is_gen_or_model_path)
             && let Some(ref m) = insp.model
         {
-            let mut s = state.store.write().await;
-            s.mark_model_unsupported(&state.email, m);
-            if state.allow_disk_save {
-                s.save_logged().await;
+            let snapshot = {
+                let mut s = state.store.write().await;
+                s.mark_model_unsupported(&state.email, m);
+                state.allow_disk_save.then(|| s.snapshot_for_save())
+            };
+            if let Some(snapshot) = snapshot {
+                snapshot.commit_logged().await;
             }
         }
         if is_target_model || is_usage_only {
@@ -1645,10 +1678,13 @@ async fn ensure_token(
         &snap.refresh_token,
     )
     .await?;
-    let mut s = state.store.write().await;
-    s.update_token(&snap.email, tok.clone(), exp);
-    if state.allow_disk_save {
-        s.save_logged().await;
+    let snapshot = {
+        let mut s = state.store.write().await;
+        s.update_token(&snap.email, tok.clone(), exp);
+        state.allow_disk_save.then(|| s.snapshot_for_save())
+    };
+    if let Some(snapshot) = snapshot {
+        snapshot.commit_logged().await;
     }
     Ok(tok)
 }
@@ -1735,7 +1771,7 @@ async fn record_context_anomaly(
     now: u64,
     allow_disk_save: bool,
 ) -> Result<AccountProbeReport, ProxyError> {
-    let status_after = {
+    let (status_after, snapshot) = {
         let mut s = store.write().await;
         let _ = s.disable_account(
             email,
@@ -1744,11 +1780,12 @@ async fn record_context_anomaly(
             detail.clone(),
             now,
         );
-        if allow_disk_save {
-            s.save_logged().await;
-        }
-        status_of(&s, email, now)
+        let snapshot = allow_disk_save.then(|| s.snapshot_for_save());
+        (status_of(&s, email, now), snapshot)
     };
+    if let Some(snapshot) = snapshot {
+        snapshot.commit_logged().await;
+    }
     Ok(AccountProbeReport {
         email: email.to_owned(),
         model: model.to_owned(),
