@@ -20,6 +20,10 @@ const MIN_REGRESSION_RATIO: f64 = 0.72;
 const MIN_REGRESSION_DROP_TOKENS: u64 = 10_000;
 /// Maximum number of tracked conversation high-watermarks held in memory.
 const MAX_WATERMARK_ENTRIES: usize = 512;
+/// Maximum byte shrinkage tolerated on the immediately preceding turn when checking
+/// prefix continuity (absorbs ephemeral client metadata on the last turn without
+/// allowing large history prunes to trigger stale watermarks).
+const MAX_TAIL_TURN_EPHEMERAL_SHRINK_BYTES: usize = 4_096;
 /// Minimum ratio of observed prompt tokens to expected minimum prompt tokens.
 const MIN_PROMPT_RATIO: f64 = 0.55;
 /// Approximate token weight per inline image/binary attachment.
@@ -54,10 +58,39 @@ pub struct ContextProfile {
     pub contents_turns: usize,
     pub history_text_bytes: usize,
     pub inline_media_count: usize,
+    pub inline_media_bytes: usize,
+    pub file_data_count: usize,
+    pub static_expected_min_prompt_tokens: u64,
     pub expected_min_prompt_tokens: u64,
     pub guard_active: bool,
     pub session_key: Option<u64>,
     pub regression_baseline_tokens: Option<u64>,
+    turn_prefix_hashes: Vec<u64>,
+    turn_text_bytes: Vec<usize>,
+}
+
+impl ContextProfile {
+    fn prefix_hash_at(&self, turn_count: usize) -> Option<u64> {
+        turn_count
+            .checked_sub(1)
+            .and_then(|idx| self.turn_prefix_hashes.get(idx).copied())
+    }
+
+    fn turn_text_bytes_at(&self, turn_idx: usize) -> Option<usize> {
+        self.turn_text_bytes.get(turn_idx).copied()
+    }
+}
+
+/// Which signal produced a [`StreamVerdict::ContextLoss`] decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextLossSource {
+    /// Observed `promptTokenCount` fell below the static payload floor (`text_bytes` + media).
+    StaticFloor,
+    /// Observed `promptTokenCount` satisfied the static floor, but regressed below the
+    /// session's cached high-watermark floor.
+    WatermarkRegression,
+    /// Upstream emitted a fresh-session or server-restart phrase without healthy usage metadata.
+    FreshSessionPhrase,
 }
 
 /// Decision reached after inspecting an SSE chunk or JSON response.
@@ -69,6 +102,7 @@ pub enum StreamVerdict {
     Healthy,
     /// Upstream silently dropped history or returned a fresh-session hallucination.
     ContextLoss {
+        source: ContextLossSource,
         observed_prompt_tokens: u64,
         expected_min_prompt_tokens: u64,
         detail: String,
@@ -250,10 +284,44 @@ fn fnv1a64_update(mut hash: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Session key = tokenizer family + system instruction + tool count + first turn.
+fn fnv1a64_json(mut h: u64, val: &Value) -> u64 {
+    match val {
+        Value::Null => fnv1a64_update(h, &[0x01]),
+        Value::Bool(b) => fnv1a64_update(h, &[if *b { 0x02 } else { 0x03 }]),
+        Value::Number(n) => {
+            h = fnv1a64_update(h, &[0x04]);
+            fnv1a64_update(h, n.to_string().as_bytes())
+        }
+        Value::String(s) => {
+            h = fnv1a64_update(h, &[0x05]);
+            h = fnv1a64_update(h, &(s.len() as u64).to_le_bytes());
+            fnv1a64_update(h, s.as_bytes())
+        }
+        Value::Array(arr) => {
+            h = fnv1a64_update(h, &[0x06]);
+            h = fnv1a64_update(h, &(arr.len() as u64).to_le_bytes());
+            for item in arr {
+                h = fnv1a64_json(h, item);
+            }
+            h
+        }
+        Value::Object(map) => {
+            h = fnv1a64_update(h, &[0x07]);
+            h = fnv1a64_update(h, &(map.len() as u64).to_le_bytes());
+            for (k, v) in map {
+                h = fnv1a64_update(h, &(k.len() as u64).to_le_bytes());
+                h = fnv1a64_update(h, k.as_bytes());
+                h = fnv1a64_json(h, v);
+            }
+            h
+        }
+    }
+}
+
+/// Session key = tokenizer family + system instruction + full tools schema + first turn.
 /// `contents[0]` stays constant across mid-session compaction, keeping the key stable
 /// for one conversation while distinguishing workspaces/agents that share a trivial
-/// opening turn but differ in system instructions, toolsets, or model family.
+/// opening turn or change tool schemas, system instructions, or model family.
 fn compute_session_key(root: &Value, model: Option<&str>, contents: &[Value]) -> Option<u64> {
     let first = contents.first()?;
     let mut h = 0xcbf29ce484222325u64;
@@ -263,23 +331,19 @@ fn compute_session_key(root: &Value, model: Option<&str>, contents: &[Value]) ->
         .get("request")
         .and_then(|r| r.get("systemInstruction"))
         .or_else(|| root.get("systemInstruction"))
-        && let Ok(encoded) = serde_json::to_vec(system_instruction)
     {
-        h = fnv1a64_update(h, &encoded);
+        h = fnv1a64_json(h, system_instruction);
     }
     h = fnv1a64_update(h, &[0xfe]);
-    if let Some(tool_count) = root
+    if let Some(tools) = root
         .get("request")
         .and_then(|r| r.get("tools"))
         .or_else(|| root.get("tools"))
-        .and_then(Value::as_array)
-        .map(Vec::len)
     {
-        h = fnv1a64_update(h, &tool_count.to_le_bytes());
+        h = fnv1a64_json(h, tools);
     }
     h = fnv1a64_update(h, &[0xfd]);
-    let encoded = serde_json::to_vec(first).ok()?;
-    h = fnv1a64_update(h, &encoded);
+    h = fnv1a64_json(h, first);
     Some(h)
 }
 
@@ -296,8 +360,23 @@ fn build_context_profile(
 
     let mut text_bytes = 0usize;
     let mut media_count = 0usize;
+    let mut media_bytes = 0usize;
+    let mut file_data_count = 0usize;
+    let mut turn_prefix_hashes = Vec::with_capacity(contents.len());
+    let mut turn_text_bytes = Vec::with_capacity(contents.len());
+    let mut rolling_hash = 0xcbf29ce484222325u64;
     for item in contents {
-        measure_content_node(item, &mut text_bytes, &mut media_count);
+        let turn_start = text_bytes;
+        measure_content_node(
+            item,
+            &mut text_bytes,
+            &mut media_count,
+            &mut media_bytes,
+            &mut file_data_count,
+        );
+        turn_text_bytes.push(text_bytes - turn_start);
+        rolling_hash = fnv1a64_json(rolling_hash, item);
+        turn_prefix_hashes.push(rolling_hash);
     }
 
     let estimated_history_tokens = (text_bytes / CONSERVATIVE_BYTES_PER_TOKEN) as u64
@@ -310,10 +389,15 @@ fn build_context_profile(
         contents_turns: contents.len(),
         history_text_bytes: text_bytes,
         inline_media_count: media_count,
+        inline_media_bytes: media_bytes,
+        file_data_count,
+        static_expected_min_prompt_tokens: expected_floor,
         expected_min_prompt_tokens: expected_floor,
         guard_active,
         session_key: compute_session_key(root, model, contents),
         regression_baseline_tokens: None,
+        turn_prefix_hashes,
+        turn_text_bytes,
     })
 }
 
@@ -321,8 +405,74 @@ fn build_context_profile(
 struct WatermarkEntry {
     contents_turns: usize,
     history_text_bytes: usize,
+    inline_media_count: usize,
+    inline_media_bytes: usize,
+    file_data_count: usize,
+    full_prefix_hash: u64,
+    stable_prefix_hash: Option<u64>,
+    tail_turn_text_bytes: usize,
     max_prompt_tokens: u64,
     last_seen_unix: u64,
+}
+
+impl WatermarkEntry {
+    fn from_profile(
+        profile: &ContextProfile,
+        observed_prompt_tokens: u64,
+        now: u64,
+    ) -> Option<Self> {
+        let full_prefix_hash = profile.prefix_hash_at(profile.contents_turns)?;
+        let stable_prefix_hash = (profile.contents_turns >= 2)
+            .then(|| profile.prefix_hash_at(profile.contents_turns - 1))
+            .flatten();
+        let tail_turn_text_bytes = profile
+            .contents_turns
+            .checked_sub(1)
+            .and_then(|idx| profile.turn_text_bytes_at(idx))
+            .unwrap_or(0);
+        Some(Self {
+            contents_turns: profile.contents_turns,
+            history_text_bytes: profile.history_text_bytes,
+            inline_media_count: profile.inline_media_count,
+            inline_media_bytes: profile.inline_media_bytes,
+            file_data_count: profile.file_data_count,
+            full_prefix_hash,
+            stable_prefix_hash,
+            tail_turn_text_bytes,
+            max_prompt_tokens: observed_prompt_tokens,
+            last_seen_unix: now,
+        })
+    }
+
+    /// True only when `profile` is a genuine monotonic append onto `self`:
+    /// no turns, text bytes, inline media payloads, or file attachments were dropped,
+    /// and the prior conversation prefix matches (allowing only bounded ephemeral
+    /// stripping on the immediately preceding turn).
+    fn is_monotonic_continuation(&self, profile: &ContextProfile) -> bool {
+        if profile.contents_turns < self.contents_turns
+            || profile.history_text_bytes < self.history_text_bytes
+            || profile.inline_media_count < self.inline_media_count
+            || profile.inline_media_bytes < self.inline_media_bytes
+            || profile.file_data_count < self.file_data_count
+        {
+            return false;
+        }
+        if profile.prefix_hash_at(self.contents_turns) == Some(self.full_prefix_hash) {
+            return true;
+        }
+        let Some(stable_hash) = self.stable_prefix_hash else {
+            return false;
+        };
+        let Some(tail_idx) = self.contents_turns.checked_sub(1) else {
+            return false;
+        };
+        profile.prefix_hash_at(tail_idx) == Some(stable_hash)
+            && profile.turn_text_bytes_at(tail_idx).is_some_and(|b| {
+                b >= self
+                    .tail_turn_text_bytes
+                    .saturating_sub(MAX_TAIL_TURN_EPHEMERAL_SHRINK_BYTES)
+            })
+    }
 }
 
 /// Bounded in-memory tracker of per-conversation upstream prompt token high-watermarks.
@@ -346,9 +496,8 @@ impl ContextWatermarkCache {
             return;
         };
         if profile.contents_turns < MIN_REGRESSION_TURNS
-            || profile.contents_turns < prev.contents_turns
-            || profile.history_text_bytes < prev.history_text_bytes
             || prev.max_prompt_tokens < MIN_REGRESSION_BASELINE_TOKENS
+            || !prev.is_monotonic_continuation(profile)
         {
             return;
         }
@@ -365,6 +514,8 @@ impl ContextWatermarkCache {
     }
 
     /// Updates the high-watermark after a healthy response confirms `observed_prompt_tokens`.
+    /// Any non-monotonic history rewrite (compaction, pruning, media removal, rewind, or
+    /// forked branch) resets the baseline cleanly to the new turn.
     pub fn record(&mut self, profile: &ContextProfile, observed_prompt_tokens: u64, now: u64) {
         if observed_prompt_tokens == 0 {
             return;
@@ -372,59 +523,80 @@ impl ContextWatermarkCache {
         let Some(key) = profile.session_key else {
             return;
         };
-        if let Some(entry) = self.entries.get_mut(&key) {
-            // A large byte shrinkage (e.g. client compaction or rewind) resets the baseline cleanly.
-            if profile.history_text_bytes < (entry.history_text_bytes * 6) / 10 {
-                *entry = WatermarkEntry {
-                    contents_turns: profile.contents_turns,
-                    history_text_bytes: profile.history_text_bytes,
-                    max_prompt_tokens: observed_prompt_tokens,
-                    last_seen_unix: now,
-                };
-            } else {
-                entry.contents_turns = entry.contents_turns.max(profile.contents_turns);
-                entry.history_text_bytes = entry.history_text_bytes.max(profile.history_text_bytes);
-                entry.max_prompt_tokens = entry.max_prompt_tokens.max(observed_prompt_tokens);
-                entry.last_seen_unix = now;
-            }
+        let next_tokens = self
+            .entries
+            .get(&key)
+            .filter(|entry| entry.is_monotonic_continuation(profile))
+            .map_or(observed_prompt_tokens, |entry| {
+                entry.max_prompt_tokens.max(observed_prompt_tokens)
+            });
+        self.insert_or_replace(key, profile, next_tokens, now);
+    }
+
+    /// Unconditionally re-baselines the session watermark to `observed_prompt_tokens`
+    /// (used when independent accounts agree that a prior high-watermark is stale).
+    pub fn reset(&mut self, profile: &ContextProfile, observed_prompt_tokens: u64, now: u64) {
+        if observed_prompt_tokens == 0 {
             return;
         }
-        if self.entries.len() >= MAX_WATERMARK_ENTRIES
+        let Some(key) = profile.session_key else {
+            return;
+        };
+        self.insert_or_replace(key, profile, observed_prompt_tokens, now);
+    }
+
+    fn insert_or_replace(
+        &mut self,
+        key: u64,
+        profile: &ContextProfile,
+        max_prompt_tokens: u64,
+        now: u64,
+    ) {
+        let Some(next_entry) = WatermarkEntry::from_profile(profile, max_prompt_tokens, now) else {
+            return;
+        };
+        if !self.entries.contains_key(&key)
+            && self.entries.len() >= MAX_WATERMARK_ENTRIES
             && let Some((&oldest_key, _)) =
                 self.entries.iter().min_by_key(|(_, e)| e.last_seen_unix)
         {
             self.entries.remove(&oldest_key);
         }
-        self.entries.insert(
-            key,
-            WatermarkEntry {
-                contents_turns: profile.contents_turns,
-                history_text_bytes: profile.history_text_bytes,
-                max_prompt_tokens: observed_prompt_tokens,
-                last_seen_unix: now,
-            },
-        );
+        self.entries.insert(key, next_entry);
     }
 }
 
-fn measure_content_node(val: &Value, text_bytes: &mut usize, media_count: &mut usize) {
+fn measure_content_node(
+    val: &Value,
+    text_bytes: &mut usize,
+    media_count: &mut usize,
+    media_bytes: &mut usize,
+    file_data_count: &mut usize,
+) {
     match val {
         Value::String(s) => *text_bytes += s.len(),
         Value::Array(arr) => {
             for item in arr {
-                measure_content_node(item, text_bytes, media_count);
+                measure_content_node(item, text_bytes, media_count, media_bytes, file_data_count);
             }
         }
         Value::Object(map) => {
             for (k, v) in map {
                 if k == "inlineData" || k == "inline_data" {
                     *media_count += 1;
+                    if let Some(data) = v.get("data").and_then(Value::as_str) {
+                        *media_bytes += data.len();
+                    }
+                    continue;
+                }
+                if k == "fileData" || k == "file_data" {
+                    *file_data_count += 1;
                     continue;
                 }
                 if k == "thoughtSignature" || k == "thought_signature" {
                     continue;
                 }
-                measure_content_node(v, text_bytes, media_count);
+                measure_content_node(v, text_bytes, media_count, media_bytes, file_data_count);
             }
         }
         Value::Number(n) => *text_bytes += n.to_string().len(),
@@ -470,11 +642,17 @@ pub fn evaluate_chunk_json(
 
     if let Some(prompt_tokens) = extract_prompt_tokens(chunk) {
         if prompt_tokens < prof.expected_min_prompt_tokens {
+            let source = if prompt_tokens < prof.static_expected_min_prompt_tokens {
+                ContextLossSource::StaticFloor
+            } else {
+                ContextLossSource::WatermarkRegression
+            };
             let hwm_tag = prof
                 .regression_baseline_tokens
                 .map(|b| format!(", prev_hwm={b}"))
                 .unwrap_or_default();
             return StreamVerdict::ContextLoss {
+                source,
                 observed_prompt_tokens: prompt_tokens,
                 expected_min_prompt_tokens: prof.expected_min_prompt_tokens,
                 detail: format!(
@@ -492,6 +670,7 @@ pub fn evaluate_chunk_json(
 
     if response_contains_context_loss_phrase(response) {
         return StreamVerdict::ContextLoss {
+            source: ContextLossSource::FreshSessionPhrase,
             observed_prompt_tokens: 0,
             expected_min_prompt_tokens: prof.expected_min_prompt_tokens,
             detail: "matched server-restart/fresh-session response pattern without usageMetadata"
@@ -522,6 +701,7 @@ pub fn finalize_eof_verdict(
     }
     if contains_context_loss_phrase(collected_text) {
         return StreamVerdict::ContextLoss {
+            source: ContextLossSource::FreshSessionPhrase,
             observed_prompt_tokens: 0,
             expected_min_prompt_tokens: prof.expected_min_prompt_tokens,
             detail: "matched fresh-session phrase at EOF with missing usageMetadata".to_owned(),
@@ -1483,6 +1663,185 @@ mod tests {
                 .unwrap()
                 .max_prompt_tokens,
             30_000
+        );
+    }
+
+    #[test]
+    fn context_watermark_ignores_media_removal_history_prune_tool_change_and_forks() {
+        let mut cache = ContextWatermarkCache::new();
+        let req_with_media = serde_json::to_vec(&json!({
+            "project": "aicode-consumers",
+            "model": "gemini-4-neon-high",
+            "request": {
+                "tools": [{"functionDeclarations": [{"name": "bash", "description": "long ".repeat(500)}]}],
+                "contents": [
+                    {"role": "user", "parts": [{"text": "root-turn"}]},
+                    {"role": "model", "parts": [{"text": "ack"}]},
+                    {"role": "user", "parts": [
+                        {"text": "x".repeat(70_000)},
+                        {"inlineData": {"mimeType": "image/png", "data": "A".repeat(40_000)}}
+                    ]}
+                ]
+            }
+        }))
+        .unwrap();
+        let mut prof1 = inspect_request(
+            "/v1internal:streamGenerateContent?alt=sse",
+            &req_with_media,
+            60_000,
+        )
+        .context_profile
+        .unwrap();
+        assert_eq!(prof1.inline_media_count, 1);
+        assert_eq!(prof1.inline_media_bytes, 40_000);
+        cache.apply_to_profile(&mut prof1);
+        cache.record(&prof1, 554_658, 1_000);
+
+        // 1. Inline media dropped while turns & text bytes grew -> must NOT enforce stale 554k HWM.
+        let req_media_dropped = serde_json::to_vec(&json!({
+            "project": "aicode-consumers",
+            "model": "gemini-4-neon-high",
+            "request": {
+                "tools": [{"functionDeclarations": [{"name": "bash", "description": "long ".repeat(500)}]}],
+                "contents": [
+                    {"role": "user", "parts": [{"text": "root-turn"}]},
+                    {"role": "model", "parts": [{"text": "ack"}]},
+                    {"role": "user", "parts": [{"text": "x".repeat(70_000)}]},
+                    {"role": "model", "parts": [{"text": "done"}]},
+                    {"role": "user", "parts": [{"text": "y".repeat(5_000)}]}
+                ]
+            }
+        }))
+        .unwrap();
+        let mut prof_no_media = inspect_request(
+            "/v1internal:streamGenerateContent?alt=sse",
+            &req_media_dropped,
+            60_000,
+        )
+        .context_profile
+        .unwrap();
+        cache.apply_to_profile(&mut prof_no_media);
+        assert_eq!(prof_no_media.regression_baseline_tokens, None);
+        assert_eq!(
+            evaluate_chunk_json(
+                &json!({"response": {"usageMetadata": {"promptTokenCount": 362_045}}}),
+                Some(&prof_no_media),
+                Duration::from_secs(60),
+            ),
+            StreamVerdict::Healthy
+        );
+
+        // 2. Moderate earlier-turn prune (<40% drop, followed by new turns that push bytes >= prev)
+        //    changes the prefix hash and must NOT trigger stale HWM.
+        let req_pruned = serde_json::to_vec(&json!({
+            "project": "aicode-consumers",
+            "model": "gemini-4-neon-high",
+            "request": {
+                "tools": [{"functionDeclarations": [{"name": "bash", "description": "long ".repeat(500)}]}],
+                "contents": [
+                    {"role": "user", "parts": [{"text": "root-turn"}]},
+                    {"role": "model", "parts": [{"text": "compacted-ack"}]},
+                    {"role": "user", "parts": [
+                        {"text": "x".repeat(55_000)},
+                        {"inlineData": {"mimeType": "image/png", "data": "A".repeat(40_000)}}
+                    ]},
+                    {"role": "model", "parts": [{"text": "ok"}]},
+                    {"role": "user", "parts": [{"text": "z".repeat(25_000)}]}
+                ]
+            }
+        }))
+        .unwrap();
+        let mut prof_pruned = inspect_request(
+            "/v1internal:streamGenerateContent?alt=sse",
+            &req_pruned,
+            60_000,
+        )
+        .context_profile
+        .unwrap();
+        cache.apply_to_profile(&mut prof_pruned);
+        assert_eq!(prof_pruned.regression_baseline_tokens, None);
+
+        // 3. Tool schema shrinks while tool_count stays 1 -> distinct session key, no stale HWM.
+        let req_tools_shrunk = serde_json::to_vec(&json!({
+            "project": "aicode-consumers",
+            "model": "gemini-4-neon-high",
+            "request": {
+                "tools": [{"functionDeclarations": [{"name": "bash", "description": "short"}]}],
+                "contents": [
+                    {"role": "user", "parts": [{"text": "root-turn"}]},
+                    {"role": "model", "parts": [{"text": "ack"}]},
+                    {"role": "user", "parts": [
+                        {"text": "x".repeat(70_000)},
+                        {"inlineData": {"mimeType": "image/png", "data": "A".repeat(40_000)}}
+                    ]},
+                    {"role": "model", "parts": [{"text": "ok"}]},
+                    {"role": "user", "parts": [{"text": "w".repeat(1_000)}]}
+                ]
+            }
+        }))
+        .unwrap();
+        let mut prof_tools = inspect_request(
+            "/v1internal:streamGenerateContent?alt=sse",
+            &req_tools_shrunk,
+            60_000,
+        )
+        .context_profile
+        .unwrap();
+        assert_ne!(prof_tools.session_key, prof1.session_key);
+        cache.apply_to_profile(&mut prof_tools);
+        assert_eq!(prof_tools.regression_baseline_tokens, None);
+
+        // 4. Bounded ephemeral metadata stripped from previous last turn (<4KB) with earlier
+        //    prefix & media intact still enforces regression guard and tags WatermarkRegression.
+        let req_ephemeral_stripped = serde_json::to_vec(&json!({
+            "project": "aicode-consumers",
+            "model": "gemini-4-neon-high",
+            "request": {
+                "tools": [{"functionDeclarations": [{"name": "bash", "description": "long ".repeat(500)}]}],
+                "contents": [
+                    {"role": "user", "parts": [{"text": "root-turn"}]},
+                    {"role": "model", "parts": [{"text": "ack"}]},
+                    {"role": "user", "parts": [
+                        {"text": "x".repeat(69_500)},
+                        {"inlineData": {"mimeType": "image/png", "data": "A".repeat(40_000)}}
+                    ]},
+                    {"role": "model", "parts": [{"text": "reply"}]},
+                    {"role": "user", "parts": [{"text": "q".repeat(2_000)}]}
+                ]
+            }
+        }))
+        .unwrap();
+        let mut prof_ephemeral = inspect_request(
+            "/v1internal:streamGenerateContent?alt=sse",
+            &req_ephemeral_stripped,
+            60_000,
+        )
+        .context_profile
+        .unwrap();
+        cache.apply_to_profile(&mut prof_ephemeral);
+        assert_eq!(prof_ephemeral.regression_baseline_tokens, Some(554_658));
+        assert!(matches!(
+            evaluate_chunk_json(
+                &json!({"response": {"usageMetadata": {"promptTokenCount": 362_045}}}),
+                Some(&prof_ephemeral),
+                Duration::from_secs(60),
+            ),
+            StreamVerdict::ContextLoss {
+                source: ContextLossSource::WatermarkRegression,
+                observed_prompt_tokens: 362_045,
+                ..
+            }
+        ));
+
+        // 5. Recording the non-monotonic media-dropped turn replaces the stale 554k baseline.
+        cache.record(&prof_no_media, 362_045, 1_100);
+        assert_eq!(
+            cache
+                .entries
+                .get(&prof_no_media.session_key.unwrap())
+                .unwrap()
+                .max_prompt_tokens,
+            362_045
         );
     }
 

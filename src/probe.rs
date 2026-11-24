@@ -1469,6 +1469,9 @@ async fn handle_pinned_passthrough(
         && is_target_model
         && let Some(ref mut prof) = insp.context_profile
     {
+        prof.static_expected_min_prompt_tokens = prof
+            .static_expected_min_prompt_tokens
+            .max(DEEP_PROBE_MIN_PROMPT_TOKENS);
         prof.expected_min_prompt_tokens = prof
             .expected_min_prompt_tokens
             .max(DEEP_PROBE_MIN_PROMPT_TOKENS);
