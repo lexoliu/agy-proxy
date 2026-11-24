@@ -17,12 +17,13 @@ use tokio::sync::{Mutex, RwLock, watch};
 
 use crate::config::RuntimeConfig;
 use crate::detector::{
-    ContextProfile, ContextWatermarkCache, QuotaScope, RequestInspection, SseEventScanner,
-    StreamVerdict, classify_quota_scope, evaluate_chunk_json, extract_antigravity_cli_user_agent,
-    extract_available_models, extract_candidate_text, extract_quota_buckets_from_summary,
-    extract_usage_delta, finalize_eof_verdict, inspect_request, is_account_disabled_http_error,
-    is_account_verification_http_error, is_authoritative_catalog_request, is_disabled_model_entry,
-    is_model_not_found_http_error, is_quota_http_error, normalize_model_id, parse_quota_cooldown,
+    ContextLossSource, ContextProfile, ContextWatermarkCache, QuotaScope, RequestInspection,
+    SseEventScanner, StreamVerdict, classify_quota_scope, evaluate_chunk_json,
+    extract_antigravity_cli_user_agent, extract_available_models, extract_candidate_text,
+    extract_quota_buckets_from_summary, extract_usage_delta, finalize_eof_verdict, inspect_request,
+    is_account_disabled_http_error, is_account_verification_http_error,
+    is_authoritative_catalog_request, is_disabled_model_entry, is_model_not_found_http_error,
+    is_quota_http_error, normalize_model_id, parse_quota_cooldown,
 };
 use crate::error::ProxyError;
 use crate::oauth::refresh_access_token;
@@ -771,6 +772,13 @@ async fn handle_remove(
     })))
 }
 
+struct PendingContextLoss {
+    email: String,
+    source: ContextLossSource,
+    observed_prompt_tokens: u64,
+    detail: String,
+}
+
 struct PassthroughCtx {
     state: AppState,
     req_guard: Arc<ActiveRequestGuard>,
@@ -780,6 +788,7 @@ struct PassthroughCtx {
     raw_body: Bytes,
     inspection: RequestInspection,
     excluded: HashSet<String>,
+    pending_context_loss: Vec<PendingContextLoss>,
     refreshed_on_401: HashSet<String>,
     same_account_429_counts: HashMap<String, u32>,
     outage_started: Option<tokio::time::Instant>,
@@ -800,6 +809,14 @@ impl PassthroughCtx {
     fn clear_outage(&mut self) {
         self.outage_started = None;
         self.network_attempts = 0;
+    }
+
+    fn prior_watermark_regression_tokens(&self) -> Option<u64> {
+        self.pending_context_loss.iter().find_map(|item| {
+            (item.source == ContextLossSource::WatermarkRegression
+                && item.observed_prompt_tokens > 0)
+                .then_some(item.observed_prompt_tokens)
+        })
     }
 
     fn decide_network_retry(
@@ -924,6 +941,7 @@ async fn handle_passthrough(
         raw_body,
         inspection,
         excluded: HashSet::new(),
+        pending_context_loss: Vec::new(),
         refreshed_on_401: HashSet::new(),
         same_account_429_counts: HashMap::new(),
         outage_started: None,
@@ -1078,7 +1096,7 @@ async fn execute_passthrough_loop(
 
     loop {
         let now = now_unix();
-        let (snap, routing_model) = {
+        let (selected, routing_model) = {
             let mut store = ctx.state.store.write().await;
             let active = store.active_model().map(str::to_owned);
             let routing_model = if ctx.inspection.is_available_models {
@@ -1101,16 +1119,52 @@ async fn execute_passthrough_loop(
             } else {
                 store.select_fill_first(routing_model.as_deref(), &ctx.excluded, now)
             };
-            match selected {
-                Ok(snap) => (snap, routing_model),
-                Err(fail) => {
-                    return Ok(PassthroughOutcome::Respond(build_exhausted_response(
-                        fail.all_quota_only,
-                        fail.all_unsupported,
-                        routing_model.as_deref(),
-                        &fail.summary,
-                    )));
+            (selected, routing_model)
+        };
+        let snap = match selected {
+            Ok(snap) => snap,
+            Err(mut fail) => {
+                let mut had_uncorroborated_watermark = false;
+                if !ctx.pending_context_loss.is_empty() {
+                    let mut committed_any = false;
+                    for item in ctx.pending_context_loss.drain(..) {
+                        if item.source == ContextLossSource::WatermarkRegression {
+                            had_uncorroborated_watermark = true;
+                            tracing::warn!(
+                                account = %item.email,
+                                observed = item.observed_prompt_tokens,
+                                reason = %item.detail,
+                                "watermark regression could not be corroborated by a peer account; leaving account enabled"
+                            );
+                        } else {
+                            disable_entire_account(
+                                &ctx.state,
+                                &item.email,
+                                DisableKind::ContextLoss,
+                                ctx.state.config.context_loss_cooldown,
+                                item.detail,
+                            )
+                            .await;
+                            committed_any = true;
+                        }
+                    }
+                    if committed_any {
+                        let mut store = ctx.state.store.write().await;
+                        if let Err(updated) = store.select_fill_first(
+                            routing_model.as_deref(),
+                            &ctx.excluded,
+                            now_unix(),
+                        ) {
+                            fail = updated;
+                        }
+                    }
                 }
+                return Ok(PassthroughOutcome::Respond(build_exhausted_response(
+                    fail.all_quota_only && !had_uncorroborated_watermark,
+                    fail.all_unsupported,
+                    routing_model.as_deref(),
+                    &fail.summary,
+                )));
             }
         };
 
@@ -1308,18 +1362,34 @@ async fn execute_passthrough_loop(
         }
 
         if status.is_success() && is_sse_response(&ctx.path_and_query, &resp_headers) {
+            let prior_wm_tokens = ctx.prior_watermark_regression_tokens();
             match handle_sse_stream(
                 resp,
                 &resp_headers,
                 &ctx.inspection,
                 &ctx.state,
                 &snap.email,
+                prior_wm_tokens,
                 Arc::clone(&ctx.req_guard),
             )
             .await
             {
                 Ok(SseOutcome::Relay(response)) => {
                     ctx.clear_outage();
+                    commit_pending_context_loss(&ctx.state, &mut ctx.pending_context_loss).await;
+                    if ctx.inspection.is_generation {
+                        trigger_auto_refresh_after_real_request(
+                            &ctx.state,
+                            &snap.email,
+                            ctx.inspection.model.as_deref(),
+                        )
+                        .await;
+                    }
+                    return Ok(PassthroughOutcome::Respond(response));
+                }
+                Ok(SseOutcome::WatermarkConsensusRelay(response)) => {
+                    ctx.clear_outage();
+                    ctx.pending_context_loss.clear();
                     if ctx.inspection.is_generation {
                         trigger_auto_refresh_after_real_request(
                             &ctx.state,
@@ -1356,16 +1426,25 @@ async fn execute_passthrough_loop(
                     .await;
                     continue;
                 }
-                Ok(SseOutcome::ContextLoss { detail }) => {
+                Ok(SseOutcome::ContextLoss {
+                    source,
+                    observed_prompt_tokens,
+                    detail,
+                }) => {
                     ctx.clear_outage();
-                    disable_entire_account(
-                        &ctx.state,
-                        &snap.email,
-                        DisableKind::ContextLoss,
-                        ctx.state.config.context_loss_cooldown,
+                    tracing::warn!(
+                        account = %snap.email,
+                        ?source,
+                        observed = observed_prompt_tokens,
+                        reason = %detail,
+                        "suspected context loss; deferring disable and replaying request on next account"
+                    );
+                    ctx.pending_context_loss.push(PendingContextLoss {
+                        email: snap.email.clone(),
+                        source,
+                        observed_prompt_tokens,
                         detail,
-                    )
-                    .await;
+                    });
                     ctx.excluded.insert(snap.email);
                     sleep_jitter(ctx.state.config.failover_jitter).await;
                     continue;
@@ -1525,18 +1604,65 @@ async fn execute_passthrough_loop(
                     ctx.inspection.context_profile.as_ref(),
                     ctx.state.config.default_quota_cooldown,
                 ) {
-                    StreamVerdict::ContextLoss { detail, .. } => {
-                        disable_entire_account(
-                            &ctx.state,
-                            &snap.email,
-                            DisableKind::ContextLoss,
-                            ctx.state.config.context_loss_cooldown,
-                            detail,
-                        )
-                        .await;
-                        ctx.excluded.insert(snap.email);
-                        sleep_jitter(ctx.state.config.failover_jitter).await;
-                        continue;
+                    StreamVerdict::ContextLoss {
+                        source,
+                        observed_prompt_tokens,
+                        detail,
+                        ..
+                    } => {
+                        let prior_wm = ctx.prior_watermark_regression_tokens();
+                        if source == ContextLossSource::WatermarkRegression
+                            && watermark_consensus_matches(prior_wm, observed_prompt_tokens)
+                        {
+                            tracing::warn!(
+                                account = %snap.email,
+                                observed = observed_prompt_tokens,
+                                prior = ?prior_wm,
+                                reason = %detail,
+                                "context watermark regression reproduced consistently across two accounts; resetting stale session watermark and relaying response"
+                            );
+                            if let Some(prof) = ctx.inspection.context_profile.as_ref() {
+                                ctx.state.watermarks.write().await.reset(
+                                    prof,
+                                    observed_prompt_tokens,
+                                    now_unix(),
+                                );
+                            }
+                            ctx.pending_context_loss.clear();
+                            if let Some(delta) = extract_usage_delta(&val) {
+                                persist_usage(
+                                    &ctx.state,
+                                    &snap.email,
+                                    ctx.inspection.model.as_deref(),
+                                    ctx.inspection.context_profile.as_ref(),
+                                    &delta,
+                                )
+                                .await;
+                            }
+                            trigger_auto_refresh_after_real_request(
+                                &ctx.state,
+                                &snap.email,
+                                ctx.inspection.model.as_deref(),
+                            )
+                            .await;
+                        } else {
+                            tracing::warn!(
+                                account = %snap.email,
+                                ?source,
+                                observed = observed_prompt_tokens,
+                                reason = %detail,
+                                "suspected context loss; deferring disable and replaying request on next account"
+                            );
+                            ctx.pending_context_loss.push(PendingContextLoss {
+                                email: snap.email.clone(),
+                                source,
+                                observed_prompt_tokens,
+                                detail,
+                            });
+                            ctx.excluded.insert(snap.email);
+                            sleep_jitter(ctx.state.config.failover_jitter).await;
+                            continue;
+                        }
                     }
                     StreamVerdict::InBandQuotaError { cooldown, reason } => {
                         let scope = classify_quota_scope(&reason, ctx.inspection.model.as_deref());
@@ -1564,6 +1690,8 @@ async fn execute_passthrough_loop(
                         continue;
                     }
                     StreamVerdict::Healthy | StreamVerdict::NeedMore => {
+                        commit_pending_context_loss(&ctx.state, &mut ctx.pending_context_loss)
+                            .await;
                         if let Some(delta) = extract_usage_delta(&val) {
                             persist_usage(
                                 &ctx.state,
@@ -1883,18 +2011,56 @@ async fn sleep_jitter(base: Duration) {
     }
 }
 
-enum SseOutcome {
-    Relay(Response),
-    QuotaError { cooldown: Duration, reason: String },
-    ContextLoss { detail: String },
+/// Returns true when two independent accounts observed closely matching prompt token
+/// counts (within 10%) on a watermark-regression verdict, proving the cached watermark
+/// is stale rather than either account dropping context.
+fn watermark_consensus_matches(prior: Option<u64>, observed: u64) -> bool {
+    let Some(prev) = prior else {
+        return false;
+    };
+    if prev == 0 || observed == 0 {
+        return false;
+    }
+    let lo = prev.min(observed);
+    let hi = prev.max(observed);
+    lo.saturating_mul(100) >= hi.saturating_mul(90)
 }
 
+async fn commit_pending_context_loss(state: &AppState, pending: &mut Vec<PendingContextLoss>) {
+    for item in pending.drain(..) {
+        disable_entire_account(
+            state,
+            &item.email,
+            DisableKind::ContextLoss,
+            state.config.context_loss_cooldown,
+            item.detail,
+        )
+        .await;
+    }
+}
+
+enum SseOutcome {
+    Relay(Response),
+    WatermarkConsensusRelay(Response),
+    QuotaError {
+        cooldown: Duration,
+        reason: String,
+    },
+    ContextLoss {
+        source: ContextLossSource,
+        observed_prompt_tokens: u64,
+        detail: String,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_sse_stream(
     resp: reqwest::Response,
     resp_headers: &HeaderMap,
     inspection: &RequestInspection,
     state: &AppState,
     email: &str,
+    prior_watermark_regression_tokens: Option<u64>,
     req_guard: Arc<ActiveRequestGuard>,
 ) -> Result<SseOutcome, ProxyError> {
     let status = resp.status();
@@ -1918,6 +2084,7 @@ async fn handle_sse_stream(
 
         let events = scanner.push(&chunk);
         let mut healthy = false;
+        let mut watermark_consensus = false;
 
         for ev in events {
             let Ok(val) = serde_json::from_str::<serde_json::Value>(&ev) else {
@@ -1938,8 +2105,41 @@ async fn handle_sse_stream(
                 StreamVerdict::InBandQuotaError { cooldown, reason } => {
                     return Ok(SseOutcome::QuotaError { cooldown, reason });
                 }
-                StreamVerdict::ContextLoss { detail, .. } => {
-                    return Ok(SseOutcome::ContextLoss { detail });
+                StreamVerdict::ContextLoss {
+                    source,
+                    observed_prompt_tokens,
+                    detail,
+                    ..
+                } => {
+                    if source == ContextLossSource::WatermarkRegression
+                        && watermark_consensus_matches(
+                            prior_watermark_regression_tokens,
+                            observed_prompt_tokens,
+                        )
+                    {
+                        tracing::warn!(
+                            account = %email,
+                            observed = observed_prompt_tokens,
+                            prior = ?prior_watermark_regression_tokens,
+                            reason = %detail,
+                            "context watermark regression reproduced consistently across two accounts; resetting stale session watermark and relaying stream"
+                        );
+                        if let Some(prof) = inspection.context_profile.as_ref() {
+                            state.watermarks.write().await.reset(
+                                prof,
+                                observed_prompt_tokens,
+                                now_unix(),
+                            );
+                        }
+                        healthy = true;
+                        watermark_consensus = true;
+                    } else {
+                        return Ok(SseOutcome::ContextLoss {
+                            source,
+                            observed_prompt_tokens,
+                            detail,
+                        });
+                    }
                 }
                 StreamVerdict::Healthy => {
                     healthy = true;
@@ -1963,11 +2163,13 @@ async fn handle_sse_stream(
                 inspection.context_profile.clone(),
                 Arc::clone(&req_guard),
             );
-            return Ok(SseOutcome::Relay(build_stream_response(
-                status,
-                filtered_headers,
-                Body::from_stream(relay_stream),
-            )));
+            let response =
+                build_stream_response(status, filtered_headers, Body::from_stream(relay_stream));
+            return Ok(if watermark_consensus {
+                SseOutcome::WatermarkConsensusRelay(response)
+            } else {
+                SseOutcome::Relay(response)
+            });
         }
     }
 
@@ -1989,8 +2191,53 @@ async fn handle_sse_stream(
             StreamVerdict::InBandQuotaError { cooldown, reason } => {
                 return Ok(SseOutcome::QuotaError { cooldown, reason });
             }
-            StreamVerdict::ContextLoss { detail, .. } => {
-                return Ok(SseOutcome::ContextLoss { detail });
+            StreamVerdict::ContextLoss {
+                source,
+                observed_prompt_tokens,
+                detail,
+                ..
+            } => {
+                if source == ContextLossSource::WatermarkRegression
+                    && watermark_consensus_matches(
+                        prior_watermark_regression_tokens,
+                        observed_prompt_tokens,
+                    )
+                {
+                    tracing::warn!(
+                        account = %email,
+                        observed = observed_prompt_tokens,
+                        prior = ?prior_watermark_regression_tokens,
+                        reason = %detail,
+                        "context watermark regression reproduced consistently across two accounts; resetting stale session watermark and relaying stream"
+                    );
+                    if let Some(prof) = inspection.context_profile.as_ref() {
+                        state.watermarks.write().await.reset(
+                            prof,
+                            observed_prompt_tokens,
+                            now_unix(),
+                        );
+                    }
+                    if let Some(delta) = last_usage {
+                        persist_usage(
+                            state,
+                            email,
+                            inspection.model.as_deref(),
+                            inspection.context_profile.as_ref(),
+                            &delta,
+                        )
+                        .await;
+                    }
+                    return Ok(SseOutcome::WatermarkConsensusRelay(build_stream_response(
+                        status,
+                        filtered_headers,
+                        Body::from(Bytes::from(buffered_raw)),
+                    )));
+                }
+                return Ok(SseOutcome::ContextLoss {
+                    source,
+                    observed_prompt_tokens,
+                    detail,
+                });
             }
             StreamVerdict::Healthy => {
                 if let Some(delta) = last_usage {
@@ -2014,7 +2261,16 @@ async fn handle_sse_stream(
     }
 
     match finalize_eof_verdict(inspection.context_profile.as_ref(), &collected_text) {
-        StreamVerdict::ContextLoss { detail, .. } => Ok(SseOutcome::ContextLoss { detail }),
+        StreamVerdict::ContextLoss {
+            source,
+            observed_prompt_tokens,
+            detail,
+            ..
+        } => Ok(SseOutcome::ContextLoss {
+            source,
+            observed_prompt_tokens,
+            detail,
+        }),
         StreamVerdict::InBandQuotaError { cooldown, reason } => {
             Ok(SseOutcome::QuotaError { cooldown, reason })
         }

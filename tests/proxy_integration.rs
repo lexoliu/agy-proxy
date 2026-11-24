@@ -3428,3 +3428,241 @@ async fn refresh_handles_403_validation_required_403_banned_and_401_token_retry(
     oauth_handle.abort();
     let _ = std::fs::remove_file(&tmp);
 }
+
+#[tokio::test]
+async fn watermark_regression_consensus_across_two_accounts_resets_watermark_without_disabling() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = std::env::temp_dir().join(format!("agy_proxy_test_{}.json", uuid::Uuid::new_v4()));
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counter_up = Arc::clone(&counter);
+    let (upstream_url, log, up_handle) = start_mock_upstream(move |call| {
+        let counter_up = Arc::clone(&counter_up);
+        async move {
+            let n = counter_up.fetch_add(1, Ordering::SeqCst);
+            match (n, call.auth.as_deref()) {
+                // Turn 1 on Account A seeds a high watermark of 554,658 tokens.
+                (0, Some("Bearer tok-a")) => make_sse_response(&[json!({
+                    "response": {
+                        "candidates": [{"content": {"parts": [{"text": "TURN_1_OK"}]}, "finishReason": "STOP"}],
+                        "usageMetadata": {"promptTokenCount": 554_658, "totalTokenCount": 554_700}
+                    }
+                })]),
+                // Turn 2: both Account A and Account B return the exact same 362,045 tokens
+                // (well above the static floor, below 554,658 * 0.72 = 399,353).
+                (1, Some("Bearer tok-a")) | (2, Some("Bearer tok-b")) => make_sse_response(&[json!({
+                    "response": {
+                        "candidates": [{"content": {"parts": [{"text": "TURN_2_CONSENSUS"}]}, "finishReason": "STOP"}],
+                        "usageMetadata": {"promptTokenCount": 362_045, "totalTokenCount": 362_100}
+                    }
+                })]),
+                // Turn 3 on Account A succeeds immediately once the stale 554k watermark was reset.
+                (3, Some("Bearer tok-a")) => make_sse_response(&[json!({
+                    "response": {
+                        "candidates": [{"content": {"parts": [{"text": "TURN_3_OK"}]}, "finishReason": "STOP"}],
+                        "usageMetadata": {"promptTokenCount": 365_000, "totalTokenCount": 365_050}
+                    }
+                })]),
+                _ => make_sse_response(&[json!({
+                    "response": {
+                        "candidates": [{"content": {"parts": [{"text": "UNEXPECTED"}]}, "finishReason": "STOP"}],
+                        "usageMetadata": {"promptTokenCount": 365_000, "totalTokenCount": 365_050}
+                    }
+                })]),
+            }
+        }
+    })
+    .await;
+
+    let (proxy_url, store, proxy_handle) = start_proxy(
+        upstream_url,
+        vec![
+            make_account("a@gmail.com", "tok-a", "proj-a"),
+            make_account("b@gmail.com", "tok-b", "proj-b"),
+            make_account("c@gmail.com", "tok-c", "proj-c"),
+        ],
+        tmp.clone(),
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+    let turn1 = serde_json::to_vec(&json!({
+        "project": "proj-a",
+        "model": "gemini-4-neon-high",
+        "request": { "contents": [
+            {"role": "user", "parts": [{"text": "consensus-root-msg"}]},
+            {"role": "model", "parts": [{"text": "ok"}]},
+            {"role": "user", "parts": [{"text": "x".repeat(70_000)}]}
+        ]}
+    }))
+    .unwrap();
+    let r1 = client
+        .post(format!(
+            "{proxy_url}/v1internal:streamGenerateContent?alt=sse"
+        ))
+        .header("content-type", "application/json")
+        .body(turn1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert!(r1.text().await.unwrap().contains("TURN_1_OK"));
+
+    let turn2 = serde_json::to_vec(&json!({
+        "project": "proj-a",
+        "model": "gemini-4-neon-high",
+        "request": { "contents": [
+            {"role": "user", "parts": [{"text": "consensus-root-msg"}]},
+            {"role": "model", "parts": [{"text": "ok"}]},
+            {"role": "user", "parts": [{"text": "x".repeat(70_000)}]},
+            {"role": "model", "parts": [{"text": "TURN_1_OK"}]},
+            {"role": "user", "parts": [{"text": "y".repeat(2_000)}]}
+        ]}
+    }))
+    .unwrap();
+    let r2 = client
+        .post(format!(
+            "{proxy_url}/v1internal:streamGenerateContent?alt=sse"
+        ))
+        .header("content-type", "application/json")
+        .body(turn2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    assert!(r2.text().await.unwrap().contains("TURN_2_CONSENSUS"));
+
+    // Neither A nor B (nor C) may be disabled, and Account C was never even touched.
+    {
+        let st = store.read().await;
+        for acc in st.accounts() {
+            assert_eq!(
+                acc.disabled_kind, None,
+                "account {} should remain enabled after watermark consensus",
+                acc.email
+            );
+        }
+    }
+
+    // Turn 3 must succeed on Account A on the very first attempt without another failover.
+    let turn3 = serde_json::to_vec(&json!({
+        "project": "proj-a",
+        "model": "gemini-4-neon-high",
+        "request": { "contents": [
+            {"role": "user", "parts": [{"text": "consensus-root-msg"}]},
+            {"role": "model", "parts": [{"text": "ok"}]},
+            {"role": "user", "parts": [{"text": "x".repeat(70_000)}]},
+            {"role": "model", "parts": [{"text": "TURN_1_OK"}]},
+            {"role": "user", "parts": [{"text": "y".repeat(2_000)}]},
+            {"role": "model", "parts": [{"text": "TURN_2_CONSENSUS"}]},
+            {"role": "user", "parts": [{"text": "z".repeat(2_000)}]}
+        ]}
+    }))
+    .unwrap();
+    let r3 = client
+        .post(format!(
+            "{proxy_url}/v1internal:streamGenerateContent?alt=sse"
+        ))
+        .header("content-type", "application/json")
+        .body(turn3)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::OK);
+    assert!(r3.text().await.unwrap().contains("TURN_3_OK"));
+
+    let calls = log.calls.lock().await;
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[0].auth.as_deref(), Some("Bearer tok-a"));
+    assert_eq!(calls[1].auth.as_deref(), Some("Bearer tok-a"));
+    assert_eq!(calls[2].auth.as_deref(), Some("Bearer tok-b"));
+    assert_eq!(calls[3].auth.as_deref(), Some("Bearer tok-a"));
+
+    proxy_handle.abort();
+    up_handle.abort();
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[tokio::test]
+async fn uncorroborated_watermark_regression_on_single_account_leaves_account_enabled() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = std::env::temp_dir().join(format!("agy_proxy_test_{}.json", uuid::Uuid::new_v4()));
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counter_up = Arc::clone(&counter);
+    let (upstream_url, _log, up_handle) = start_mock_upstream(move |_call| {
+        let counter_up = Arc::clone(&counter_up);
+        async move {
+            let n = counter_up.fetch_add(1, Ordering::SeqCst);
+            let tokens = if n == 0 { 285_000 } else { 110_000 };
+            make_sse_response(&[json!({
+                "response": {
+                    "candidates": [{"content": {"parts": [{"text": format!("TURN_{n}")}]}, "finishReason": "STOP"}],
+                    "usageMetadata": {"promptTokenCount": tokens, "totalTokenCount": tokens + 40}
+                }
+            })])
+        }
+    })
+    .await;
+
+    let (proxy_url, store, proxy_handle) = start_proxy(
+        upstream_url,
+        vec![make_account("only@gmail.com", "tok-only", "proj-only")],
+        tmp.clone(),
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+    let turn1 = serde_json::to_vec(&json!({
+        "project": "proj-only",
+        "model": "gemini-4-neon-high",
+        "request": { "contents": [
+            {"role": "user", "parts": [{"text": "single-acct-root"}]},
+            {"role": "model", "parts": [{"text": "ok"}]},
+            {"role": "user", "parts": [{"text": "x".repeat(40_000)}]}
+        ]}
+    }))
+    .unwrap();
+    let r1 = client
+        .post(format!(
+            "{proxy_url}/v1internal:streamGenerateContent?alt=sse"
+        ))
+        .header("content-type", "application/json")
+        .body(turn1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    let _ = r1.text().await.unwrap();
+
+    let turn2 = serde_json::to_vec(&json!({
+        "project": "proj-only",
+        "model": "gemini-4-neon-high",
+        "request": { "contents": [
+            {"role": "user", "parts": [{"text": "single-acct-root"}]},
+            {"role": "model", "parts": [{"text": "ok"}]},
+            {"role": "user", "parts": [{"text": "x".repeat(40_000)}]},
+            {"role": "model", "parts": [{"text": "TURN_0"}]},
+            {"role": "user", "parts": [{"text": "y".repeat(2_000)}]}
+        ]}
+    }))
+    .unwrap();
+    let r2 = client
+        .post(format!(
+            "{proxy_url}/v1internal:streamGenerateContent?alt=sse"
+        ))
+        .header("content-type", "application/json")
+        .body(turn2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::SERVICE_UNAVAILABLE);
+    {
+        let st = store.read().await;
+        assert_eq!(st.accounts()[0].disabled_kind, None);
+    }
+
+    proxy_handle.abort();
+    up_handle.abort();
+    let _ = std::fs::remove_file(&tmp);
+}
