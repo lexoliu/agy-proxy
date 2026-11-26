@@ -9,7 +9,7 @@ use thiserror::Error;
 /// Formats a `reqwest::Error` with its full `StdError::source()` chain so
 /// outer `Display` messages (`"error sending request for url (...)"`) retain
 /// the underlying timeout or I/O cause.
-fn format_reqwest_error(err: &reqwest::Error) -> String {
+pub(crate) fn format_reqwest_error(err: &reqwest::Error) -> String {
     let mut out = err.to_string();
     let mut cur = err.source();
     while let Some(src) = cur {
