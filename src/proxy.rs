@@ -25,7 +25,7 @@ use crate::detector::{
     is_authoritative_catalog_request, is_disabled_model_entry, is_model_not_found_http_error,
     is_quota_http_error, normalize_model_id, parse_quota_cooldown,
 };
-use crate::error::ProxyError;
+use crate::error::{ProxyError, format_reqwest_error};
 use crate::oauth::refresh_access_token;
 use crate::probe::{
     AccountWarmupReport, ProbeVerdict, WarmupVerdict, probe_and_update_account, refresh_all_quotas,
@@ -793,6 +793,8 @@ struct PassthroughCtx {
     same_account_429_counts: HashMap<String, u32>,
     outage_started: Option<tokio::time::Instant>,
     network_attempts: u32,
+    oauth_transport_fallback: Option<String>,
+    cached_token_rejected: HashSet<String>,
 }
 
 enum RetryAction {
@@ -825,6 +827,8 @@ impl PassthroughCtx {
         is_sse_req: bool,
         in_sse_keepalive: bool,
     ) -> Option<RetryAction> {
+        self.oauth_transport_fallback = None;
+        self.cached_token_rejected.clear();
         // A draining instance must never park a request in the outage retry loop.
         if self.state.control.is_draining() {
             return None;
@@ -946,6 +950,8 @@ async fn handle_passthrough(
         same_account_429_counts: HashMap::new(),
         outage_started: None,
         network_attempts: 0,
+        oauth_transport_fallback: None,
+        cached_token_rejected: HashSet::new(),
     };
 
     match execute_passthrough_loop(&mut ctx, false).await? {
@@ -1109,21 +1115,54 @@ async fn execute_passthrough_loop(
             } else {
                 ctx.inspection.model.clone()
             };
+            let effective_excluded = if ctx.oauth_transport_fallback.is_some() {
+                let mut ex = ctx.excluded.clone();
+                ex.extend(ctx.cached_token_rejected.iter().cloned());
+                for acc in store.accounts() {
+                    if acc.expires_at_unix <= now {
+                        ex.insert(acc.email.clone());
+                    }
+                }
+                std::borrow::Cow::Owned(ex)
+            } else {
+                std::borrow::Cow::Borrowed(&ctx.excluded)
+            };
             let selected = if ctx.inspection.is_available_models && routing_model.is_none() {
-                match store.select_for_model_catalog(&ctx.excluded, now) {
+                match store.select_for_model_catalog(&effective_excluded, now) {
                     Some(snap) => Ok(snap),
-                    None => store.select_for_usage_or_metadata(None, &ctx.excluded, now),
+                    None => store.select_for_usage_or_metadata(None, &effective_excluded, now),
                 }
             } else if ctx.inspection.is_usage_or_model_query {
-                store.select_for_usage_or_metadata(routing_model.as_deref(), &ctx.excluded, now)
+                store.select_for_usage_or_metadata(
+                    routing_model.as_deref(),
+                    &effective_excluded,
+                    now,
+                )
             } else {
-                store.select_fill_first(routing_model.as_deref(), &ctx.excluded, now)
+                store.select_fill_first(routing_model.as_deref(), &effective_excluded, now)
             };
             (selected, routing_model)
         };
         let snap = match selected {
             Ok(snap) => snap,
             Err(mut fail) => {
+                if let Some(reason) = ctx.oauth_transport_fallback.take() {
+                    ctx.cached_token_rejected.clear();
+                    match ctx.decide_network_retry(&reason, is_sse_req, in_sse_keepalive) {
+                        Some(RetryAction::UpgradeSse { first_wait }) => {
+                            return Ok(PassthroughOutcome::UpgradeSse { first_wait });
+                        }
+                        Some(RetryAction::Sleep(step)) => {
+                            tokio::time::sleep(step).await;
+                            continue;
+                        }
+                        None => {
+                            return Ok(PassthroughOutcome::Respond(
+                                build_network_unavailable_response(&reason),
+                            ));
+                        }
+                    }
+                }
                 let mut had_uncorroborated_watermark = false;
                 if !ctx.pending_context_loss.is_empty() {
                     let mut committed_any = false;
@@ -1168,37 +1207,39 @@ async fn execute_passthrough_loop(
             }
         };
 
-        let access_token = match ensure_fresh_token(&ctx.state, &snap, false).await {
-            Ok(tok) => tok,
-            Err(ProxyError::Http(net_err)) => {
-                let reason = format!("oauth token refresh transport error: {net_err}");
-                match ctx.decide_network_retry(&reason, is_sse_req, in_sse_keepalive) {
-                    Some(RetryAction::UpgradeSse { first_wait }) => {
-                        return Ok(PassthroughOutcome::UpgradeSse { first_wait });
-                    }
-                    Some(RetryAction::Sleep(step)) => {
-                        tokio::time::sleep(step).await;
-                        continue;
-                    }
-                    None => {
-                        return Ok(PassthroughOutcome::Respond(
-                            build_network_unavailable_response(&reason),
-                        ));
-                    }
+        let access_token = if ctx.oauth_transport_fallback.is_some() && snap.expires_at_unix > now {
+            snap.access_token.clone()
+        } else {
+            match ensure_fresh_token(&ctx.state, &snap, false).await {
+                Ok(tok) => tok,
+                Err(ProxyError::Http(net_err)) => {
+                    let reason = format!(
+                        "oauth token refresh transport error: {}",
+                        format_reqwest_error(&net_err)
+                    );
+                    tracing::warn!(
+                        account = %snap.email,
+                        path = %ctx.path_and_query,
+                        %reason,
+                        "OAuth token refresh transport error; checking for eligible accounts with unexpired cached tokens"
+                    );
+                    ctx.cached_token_rejected.insert(snap.email);
+                    ctx.oauth_transport_fallback = Some(reason);
+                    continue;
                 }
-            }
-            Err(err) => {
-                tracing::warn!(account = %snap.email, %err, "OAuth token refresh rejected; cooling account");
-                mark_global_cooldown_and_save(
-                    &ctx.state,
-                    &snap.email,
-                    Duration::from_secs(300),
-                    format!("oauth refresh failed: {err}"),
-                )
-                .await;
-                ctx.excluded.insert(snap.email);
-                sleep_jitter(ctx.state.config.failover_jitter).await;
-                continue;
+                Err(err) => {
+                    tracing::warn!(account = %snap.email, %err, "OAuth token refresh rejected; cooling account");
+                    mark_global_cooldown_and_save(
+                        &ctx.state,
+                        &snap.email,
+                        Duration::from_secs(300),
+                        format!("oauth refresh failed: {err}"),
+                    )
+                    .await;
+                    ctx.excluded.insert(snap.email);
+                    sleep_jitter(ctx.state.config.failover_jitter).await;
+                    continue;
+                }
             }
         };
 
@@ -1231,7 +1272,7 @@ async fn execute_passthrough_loop(
         let resp = match upstream_req.send().await {
             Ok(r) => r,
             Err(err) => {
-                let reason = format!("upstream transport error: {err}");
+                let reason = format!("upstream transport error: {}", format_reqwest_error(&err));
                 match ctx.decide_network_retry(&reason, is_sse_req, in_sse_keepalive) {
                     Some(RetryAction::UpgradeSse { first_wait }) => {
                         return Ok(PassthroughOutcome::UpgradeSse { first_wait });
@@ -1253,32 +1294,42 @@ async fn execute_passthrough_loop(
         let resp_headers = resp.headers().clone();
 
         if status == StatusCode::UNAUTHORIZED {
-            ctx.clear_outage();
+            if ctx.oauth_transport_fallback.is_some() {
+                tracing::warn!(
+                    account = %snap.email,
+                    path = %ctx.path_and_query,
+                    "cached access token rejected with HTTP 401 during OAuth transport outage; trying next cached-token account"
+                );
+                ctx.cached_token_rejected.insert(snap.email);
+                continue;
+            }
             if ctx.refreshed_on_401.insert(snap.email.clone()) {
                 tracing::info!(account = %snap.email, "received HTTP 401; forcing OAuth token refresh");
                 match ensure_fresh_token(&ctx.state, &snap, true).await {
-                    Ok(_) => continue,
+                    Ok(_) => {
+                        ctx.clear_outage();
+                        continue;
+                    }
                     Err(ProxyError::Http(net_err)) => {
                         ctx.refreshed_on_401.remove(&snap.email);
-                        let reason = format!("401 oauth refresh transport error: {net_err}");
-                        match ctx.decide_network_retry(&reason, is_sse_req, in_sse_keepalive) {
-                            Some(RetryAction::UpgradeSse { first_wait }) => {
-                                return Ok(PassthroughOutcome::UpgradeSse { first_wait });
-                            }
-                            Some(RetryAction::Sleep(step)) => {
-                                tokio::time::sleep(step).await;
-                                continue;
-                            }
-                            None => {
-                                return Ok(PassthroughOutcome::Respond(
-                                    build_network_unavailable_response(&reason),
-                                ));
-                            }
-                        }
+                        let reason = format!(
+                            "401 oauth refresh transport error: {}",
+                            format_reqwest_error(&net_err)
+                        );
+                        tracing::warn!(
+                            account = %snap.email,
+                            path = %ctx.path_and_query,
+                            %reason,
+                            "401 OAuth refresh hit transport error; checking for eligible accounts with unexpired cached tokens"
+                        );
+                        ctx.cached_token_rejected.insert(snap.email);
+                        ctx.oauth_transport_fallback = Some(reason);
+                        continue;
                     }
                     Err(_) => {}
                 }
             }
+            ctx.clear_outage();
             mark_global_cooldown_and_save(
                 &ctx.state,
                 &snap.email,
@@ -1299,7 +1350,10 @@ async fn execute_passthrough_loop(
             let err_bytes = match resp.bytes().await {
                 Ok(b) => b,
                 Err(err) => {
-                    let reason = format!("error reading {status} body: {err}");
+                    let reason = format!(
+                        "error reading {status} body: {}",
+                        format_reqwest_error(&err)
+                    );
                     match ctx.decide_network_retry(&reason, is_sse_req, in_sse_keepalive) {
                         Some(RetryAction::UpgradeSse { first_wait }) => {
                             return Ok(PassthroughOutcome::UpgradeSse { first_wait });
@@ -1450,7 +1504,10 @@ async fn execute_passthrough_loop(
                     continue;
                 }
                 Err(ProxyError::Http(net_err)) => {
-                    let reason = format!("SSE preflight transport drop: {net_err}");
+                    let reason = format!(
+                        "SSE preflight transport drop: {}",
+                        format_reqwest_error(&net_err)
+                    );
                     match ctx.decide_network_retry(&reason, is_sse_req, in_sse_keepalive) {
                         Some(RetryAction::UpgradeSse { first_wait }) => {
                             return Ok(PassthroughOutcome::UpgradeSse { first_wait });
@@ -1481,7 +1538,10 @@ async fn execute_passthrough_loop(
                 b
             }
             Err(err) => {
-                let reason = format!("response body transport drop: {err}");
+                let reason = format!(
+                    "response body transport drop: {}",
+                    format_reqwest_error(&err)
+                );
                 match ctx.decide_network_retry(&reason, is_sse_req, in_sse_keepalive) {
                     Some(RetryAction::UpgradeSse { first_wait }) => {
                         return Ok(PassthroughOutcome::UpgradeSse { first_wait });
@@ -1816,14 +1876,26 @@ async fn ensure_fresh_token(
         }
     }
 
-    let (new_token, new_exp) = refresh_access_token(
+    let (new_token, new_exp) = match refresh_access_token(
         &state.http,
         &state.config.oauth_token_url,
         &state.config.oauth_client_id,
         &state.config.oauth_client_secret,
         &snap.refresh_token,
     )
-    .await?;
+    .await
+    {
+        Ok(pair) => pair,
+        Err(ProxyError::Http(err)) if !force && snap.expires_at_unix > now_unix() => {
+            tracing::warn!(
+                account = %snap.email,
+                error = %format_reqwest_error(&err),
+                "proactive OAuth refresh hit transport error; reusing still-unexpired access token"
+            );
+            return Ok(snap.access_token.clone());
+        }
+        Err(err) => return Err(err),
+    };
 
     let snapshot = {
         let mut store = state.store.write().await;

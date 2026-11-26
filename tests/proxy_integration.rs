@@ -3666,3 +3666,296 @@ async fn uncorroborated_watermark_regression_on_single_account_leaves_account_en
     up_handle.abort();
     let _ = std::fs::remove_file(&tmp);
 }
+
+/// When `oauth2.googleapis.com` is unreachable while upstream APIs are healthy,
+/// requests whose fill-first account holds an expired token must fail over
+/// immediately to an eligible account holding an unexpired cached token rather
+/// than returning HTTP 503 or cooling the expired account.
+#[tokio::test]
+async fn oauth_refresh_transport_error_fails_over_to_account_with_unexpired_cached_token() {
+    let tmp = std::env::temp_dir().join(format!("agy_proxy_test_{}.json", uuid::Uuid::new_v4()));
+
+    // Closed loopback port simulating an unreachable OAuth token endpoint.
+    let closed_oauth = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_oauth_addr = closed_oauth.local_addr().unwrap();
+    drop(closed_oauth);
+
+    let (upstream_url, log, up_handle) = start_mock_upstream(|call| async move {
+        if call.path_and_query.contains("loadCodeAssist") {
+            return Response::new(Body::from(
+                json!({
+                    "currentTier": {"id": "free-tier"},
+                    "paidTier": {"id": "g1-ultra-tier"},
+                    "cloudaicompanionProject": "proj-c"
+                })
+                .to_string(),
+            ));
+        }
+        if call.path_and_query.contains("fetchAvailableModels") {
+            return Response::new(Body::from(
+                json!({
+                    "models": {
+                        "gemini-4-neon-high": {"displayName": "Gemini 4 Neon (High)"}
+                    }
+                })
+                .to_string(),
+            ));
+        }
+        make_sse_response(&[json!({
+            "response": {
+                "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "SERVED_FROM_CACHED_TOKEN"}]}}],
+                "usageMetadata": {"promptTokenCount": 120, "candidatesTokenCount": 8, "totalTokenCount": 128}
+            }
+        })])
+    })
+    .await;
+
+    let now = agy_proxy::store::now_unix();
+    let mut expired_a = make_account("a@gmail.com", "expired-a", "proj-a");
+    expired_a.expires_at_unix = 0;
+    expired_a.group_cooldowns.insert(
+        "gemini".to_owned(),
+        agy_proxy::store::CooldownInfo {
+            until_unix: now + 3_600,
+            reason: "gemini-5h remaining=0%".to_owned(),
+        },
+    );
+    let mut expired_b = make_account("b@gmail.com", "expired-b", "proj-b");
+    expired_b.expires_at_unix = 0;
+    let fresh_c = make_account("c@gmail.com", "tok-c", "proj-c");
+
+    let store = Arc::new(RwLock::new(AccountStore::new(
+        tmp.clone(),
+        vec![expired_a, expired_b, fresh_c],
+    )));
+    let mut state = test_app_state(
+        upstream_url,
+        "agy".to_owned(),
+        Arc::clone(&store),
+        ControlHandles::default(),
+    );
+    state.config.oauth_token_url = format!("http://{dead_oauth_addr}/token");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let proxy_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(state)).await;
+    });
+
+    let client = reqwest::Client::new();
+
+    // 1. Non-model `loadCodeAssist` picks [0] (expired), fails OAuth transport, and
+    //    fails over immediately to [2] (`tok-c`) instead of returning 503.
+    let lca = client
+        .post(format!("http://{addr}/v1internal:loadCodeAssist"))
+        .header("content-type", "application/json")
+        .body(r#"{"metadata":{"ideType":"ANTIGRAVITY"}}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lca.status(), StatusCode::OK);
+
+    // 2. `fetchAvailableModels` succeeds via [2] (`tok-c`).
+    let models = client
+        .post(format!("http://{addr}/v1internal:fetchAvailableModels"))
+        .header("user-agent", "antigravity/cli/1.5.17 darwin/arm64")
+        .header("content-type", "application/json")
+        .body(r#"{"project":"proj-a"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(models.status(), StatusCode::OK);
+    let models_json: Value = models.json().await.unwrap();
+    assert!(models_json["models"]["gemini-4-neon-high"].is_object());
+
+    // 3. Streaming generation skips [0] (gemini cooldown), tries [1] (expired -> OAuth
+    //    transport error), and fails over immediately to [2] (`tok-c`).
+    let gen_resp = client
+        .post(format!(
+            "http://{addr}/v1internal:streamGenerateContent?alt=sse"
+        ))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::to_vec(&json!({
+                "project": "proj-a",
+                "model": "gemini-4-neon-high",
+                "request": { "contents": [{"role": "user", "parts": [{"text": "hi"}]}] }
+            }))
+            .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gen_resp.status(), StatusCode::OK);
+    assert!(
+        gen_resp
+            .text()
+            .await
+            .unwrap()
+            .contains("SERVED_FROM_CACHED_TOKEN")
+    );
+
+    {
+        let calls = log.calls.lock().await;
+        assert_eq!(calls.len(), 3);
+        for c in calls.iter() {
+            assert_eq!(c.auth.as_deref(), Some("Bearer tok-c"));
+        }
+    }
+    // OAuth transport failures must never cool down or disable expired accounts.
+    {
+        let s = store.read().await;
+        assert!(s.accounts()[0].global_cooldown.is_none());
+        assert!(s.accounts()[1].global_cooldown.is_none());
+        assert_eq!(s.accounts()[0].disabled_kind, None);
+        assert_eq!(s.accounts()[1].disabled_kind, None);
+    }
+
+    proxy_handle.abort();
+    up_handle.abort();
+    let _ = std::fs::remove_file(&tmp);
+}
+
+/// When OAuth refresh hits a transport error and no eligible account holds a usable
+/// cached token (either all tokens are expired or the remaining cached token returns
+/// 401), non-SSE requests stay bounded, return retryable 503 with the underlying
+/// reqwest error cause, and never cool down accounts.
+#[tokio::test]
+async fn oauth_refresh_transport_error_with_no_usable_cached_token_returns_bounded_503_with_cause()
+{
+    let tmp = std::env::temp_dir().join(format!("agy_proxy_test_{}.json", uuid::Uuid::new_v4()));
+
+    let closed_oauth = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_oauth_addr = closed_oauth.local_addr().unwrap();
+    drop(closed_oauth);
+
+    let (upstream_url, _log, up_handle) = start_mock_upstream(|_call| async move {
+        let mut resp = Response::new(Body::from(
+            json!({"error": {"code": 401, "message": "Invalid Credentials"}}).to_string(),
+        ));
+        *resp.status_mut() = StatusCode::UNAUTHORIZED;
+        resp
+    })
+    .await;
+
+    let mut expired_a = make_account("a@gmail.com", "expired-a", "proj-a");
+    expired_a.expires_at_unix = 0;
+    let revoked_b = make_account("b@gmail.com", "revoked-b", "proj-b");
+
+    let store = Arc::new(RwLock::new(AccountStore::new(
+        tmp.clone(),
+        vec![expired_a, revoked_b],
+    )));
+    let mut state = test_app_state(
+        upstream_url,
+        "agy".to_owned(),
+        Arc::clone(&store),
+        ControlHandles::default(),
+    );
+    state.config.oauth_token_url = format!("http://{dead_oauth_addr}/token");
+    state.config.network_retry_interval = Duration::from_millis(20);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let proxy_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(state)).await;
+    });
+
+    let resp = tokio::time::timeout(
+        Duration::from_secs(3),
+        reqwest::Client::new()
+            .post(format!("http://{addr}/v1internal:loadCodeAssist"))
+            .header("content-type", "application/json")
+            .body("{}")
+            .send(),
+    )
+    .await
+    .expect(
+        "non-SSE request must stay bounded when cached fallback returns 401 during OAuth outage",
+    )
+    .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        resp.headers()
+            .get(http::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()),
+        Some("15")
+    );
+    let body: Value = resp.json().await.unwrap();
+    let msg = body["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains("oauth token refresh transport error"),
+        "expected OAuth refresh transport error message, got: {msg}"
+    );
+    let lower = msg.to_ascii_lowercase();
+    assert!(
+        lower.contains("connect") || lower.contains("refused"),
+        "expected underlying reqwest cause chain in error message, got: {msg}"
+    );
+    {
+        let s = store.read().await;
+        assert!(s.accounts()[0].global_cooldown.is_none());
+        assert!(s.accounts()[1].global_cooldown.is_none());
+    }
+
+    proxy_handle.abort();
+    up_handle.abort();
+    let _ = std::fs::remove_file(&tmp);
+}
+
+/// If a proactive pre-refresh inside the 60s expiry margin hits a transport error,
+/// the proxy reuses the still-unexpired access token instead of failing the request.
+#[tokio::test]
+async fn proactive_oauth_refresh_transport_error_reuses_still_unexpired_token() {
+    let tmp = std::env::temp_dir().join(format!("agy_proxy_test_{}.json", uuid::Uuid::new_v4()));
+
+    let closed_oauth = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_oauth_addr = closed_oauth.local_addr().unwrap();
+    drop(closed_oauth);
+
+    let (upstream_url, log, up_handle) = start_mock_upstream(|_call| async move {
+        Response::new(Body::from(
+            json!({"currentTier": {"id": "free-tier"}, "cloudaicompanionProject": "proj-a"})
+                .to_string(),
+        ))
+    })
+    .await;
+
+    let mut near_expiry = make_account("a@gmail.com", "tok-still-valid", "proj-a");
+    near_expiry.expires_at_unix = agy_proxy::store::now_unix() + 30;
+
+    let store = Arc::new(RwLock::new(AccountStore::new(
+        tmp.clone(),
+        vec![near_expiry],
+    )));
+    let mut state = test_app_state(
+        upstream_url,
+        "agy".to_owned(),
+        Arc::clone(&store),
+        ControlHandles::default(),
+    );
+    state.config.oauth_token_url = format!("http://{dead_oauth_addr}/token");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let proxy_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(state)).await;
+    });
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/v1internal:loadCodeAssist"))
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let calls = log.calls.lock().await;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].auth.as_deref(), Some("Bearer tok-still-valid"));
+
+    proxy_handle.abort();
+    up_handle.abort();
+    let _ = std::fs::remove_file(&tmp);
+}

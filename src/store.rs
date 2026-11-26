@@ -1249,8 +1249,8 @@ impl AccountStore {
     /// `fetchAvailableModels`-style requests, so the client's model list reflects the
     /// pool's full capability rather than whichever account happens to be fill-first
     /// (e.g. an Ultra account behind five Pro accounts still answers the catalog).
-    /// Ties and unknown catalogs prefer the lowest index; returns `None` when no
-    /// account is currently usable at all.
+    /// Equal-width ties prefer an account with a fresh access token, then the lowest
+    /// index; returns `None` when no account is currently usable at all.
     pub fn select_for_model_catalog(
         &mut self,
         excluded: &HashSet<String>,
@@ -1259,19 +1259,20 @@ impl AccountStore {
         for acc in &mut self.accounts {
             acc.prune_expired(now);
         }
-        let mut best: Option<usize> = None;
-        let mut best_size = 0usize;
+        let mut best: Option<(usize, usize, bool)> = None;
         for (idx, acc) in self.accounts.iter().enumerate() {
             if excluded.contains(&acc.email) || !acc.is_eligible_at(None, now) {
                 continue;
             }
             let size = acc.available_models.as_ref().map_or(0, |m| m.len());
-            if best.is_none() || size > best_size {
-                best = Some(idx);
-                best_size = size;
+            let fresh_token = acc.expires_at_unix > now.saturating_add(60);
+            if best.is_none_or(|(_, best_size, best_fresh)| {
+                (size, fresh_token) > (best_size, best_fresh)
+            }) {
+                best = Some((idx, size, fresh_token));
             }
         }
-        best.map(|idx| AccountSnapshot::from_record(idx, &self.accounts[idx]))
+        best.map(|(idx, _, _)| AccountSnapshot::from_record(idx, &self.accounts[idx]))
     }
 
     /// Picks the lowest-index account eligible for `model` that is not in `excluded`.
@@ -2141,6 +2142,38 @@ mod tests {
             "pro@example.com"
         );
         assert!(store.select_for_model_catalog(&empty, 1_000).is_some());
+    }
+
+    #[test]
+    fn model_catalog_tie_prefers_fresh_token_over_expired() {
+        let empty = HashSet::new();
+        let mut expired = dummy_account("pro-expired@example.com");
+        expired.expires_at_unix = 900;
+        let mut fresh = dummy_account("ultra-fresh@example.com");
+        fresh.expires_at_unix = 2_000;
+        let mut store = AccountStore::new(PathBuf::from("/tmp/unused5.json"), vec![expired, fresh]);
+        let same_models: BTreeSet<String> = ["m-a", "m-b"].iter().map(|s| s.to_string()).collect();
+        store.update_available_models("pro-expired@example.com", same_models.clone());
+        store.update_available_models("ultra-fresh@example.com", same_models);
+
+        // Equal catalog width prefers the account with a fresh token over an expired one.
+        assert_eq!(
+            store.select_for_model_catalog(&empty, 1_000).unwrap().email,
+            "ultra-fresh@example.com"
+        );
+
+        // A strictly wider catalog still wins even if its token needs a refresh.
+        store.update_available_models(
+            "pro-expired@example.com",
+            ["m-a", "m-b", "m-c"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        );
+        assert_eq!(
+            store.select_for_model_catalog(&empty, 1_000).unwrap().email,
+            "pro-expired@example.com"
+        );
     }
 
     #[test]

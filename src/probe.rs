@@ -23,7 +23,7 @@ use crate::detector::{
     is_account_verification_http_error, is_authoritative_catalog_request,
     is_model_not_found_http_error, is_quota_http_error, parse_quota_cooldown,
 };
-use crate::error::ProxyError;
+use crate::error::{ProxyError, format_reqwest_error};
 use crate::oauth::refresh_access_token;
 use crate::replay::{
     extract_current_tier_from_load_code_assist, extract_project_from_load_code_assist,
@@ -1818,14 +1818,26 @@ async fn ensure_account_token(
             return Ok(acc.access_token.clone());
         }
     }
-    let (tok, exp) = refresh_access_token(
+    let (tok, exp) = match refresh_access_token(
         http,
         &config.oauth_token_url,
         &config.oauth_client_id,
         &config.oauth_client_secret,
         &snap.refresh_token,
     )
-    .await?;
+    .await
+    {
+        Ok(pair) => pair,
+        Err(ProxyError::Http(err)) if !force && snap.expires_at_unix > now_unix() => {
+            tracing::warn!(
+                account = %snap.email,
+                error = %format_reqwest_error(&err),
+                "proactive OAuth refresh hit transport error; reusing still-unexpired access token"
+            );
+            return Ok(snap.access_token.clone());
+        }
+        Err(err) => return Err(err),
+    };
     let snapshot = {
         let mut s = store.write().await;
         s.update_token(&snap.email, tok.clone(), exp);
