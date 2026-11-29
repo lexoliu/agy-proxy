@@ -6,7 +6,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use futures::StreamExt;
 use serde_json::{Value, json};
@@ -1800,6 +1800,7 @@ async fn enable_endpoint_clears_quota_cooldown_by_default() {
         agy_proxy::store::CooldownInfo {
             until_unix: u64::MAX / 2,
             reason: "gemini-weekly remaining=0%".to_owned(),
+            cause: None,
         },
     );
     let acc_b = make_account("b@gmail.com", "tok-b", "proj-b");
@@ -2458,6 +2459,7 @@ async fn fetch_available_models_synthesizes_union_catalog_across_tiers() {
     ultra.global_cooldown = Some(agy_proxy::store::CooldownInfo {
         until_unix: now + 3_600,
         reason: "cooldown".to_owned(),
+        cause: None,
     });
     let pro = make_account("pro@gmail.com", "tok-pro", "p");
 
@@ -3719,6 +3721,7 @@ async fn oauth_refresh_transport_error_fails_over_to_account_with_unexpired_cach
         agy_proxy::store::CooldownInfo {
             until_unix: now + 3_600,
             reason: "gemini-5h remaining=0%".to_owned(),
+            cause: None,
         },
     );
     let mut expired_b = make_account("b@gmail.com", "expired-b", "proj-b");
@@ -4109,6 +4112,307 @@ async fn status_endpoint_reports_weekly_api_usd_and_token_breakdown() {
     assert_eq!(wr2["kind"], "actual_exhausted");
     assert!((wr2["weekly_usd"].as_f64().unwrap() - 16.0).abs() < 1e-6);
     assert_eq!(wr2["remaining_usd"].as_f64(), Some(0.0));
+
+    proxy_handle.abort();
+    up_handle.abort();
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[tokio::test]
+async fn location_ineligible_403_fails_over_cools_temporarily_and_clears_on_refresh() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "agy_proxy_loc_failover_{}.json",
+        uuid::Uuid::new_v4()
+    ));
+    let block_free = Arc::new(AtomicBool::new(true));
+    let block_flag = Arc::clone(&block_free);
+
+    let (up_url, log, up_handle) = start_mock_upstream(move |call: RecordedCall| {
+        let block_flag = Arc::clone(&block_flag);
+        async move {
+            if call.path_and_query.contains("loadCodeAssist") {
+                return (
+                    StatusCode::OK,
+                    [(http::header::CONTENT_TYPE, "application/json")],
+                    r#"{"currentTier":{"id":"free-tier"},"cloudaicompanionProject":"aicode-consumers"}"#,
+                )
+                    .into_response();
+            }
+            if call.auth.as_deref() == Some("Bearer tok-free") && block_flag.load(Ordering::SeqCst)
+            {
+                return (
+                    StatusCode::FORBIDDEN,
+                    [(http::header::CONTENT_TYPE, "application/json")],
+                    r#"{"error":{"code":403,"message":"Your current account is not eligible for Gemini Code Assist for individuals because it is not currently available in your location.","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"UNSUPPORTED_LOCATION"}]}}"#,
+                )
+                    .into_response();
+            }
+            if call.path_and_query.contains("retrieveUserQuotaSummary") {
+                return (
+                    StatusCode::OK,
+                    [(http::header::CONTENT_TYPE, "application/json")],
+                    r#"{"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-weekly","window":"weekly","remainingFraction":0.9}]}]}"#,
+                )
+                    .into_response();
+            }
+            (
+                StatusCode::OK,
+                [(http::header::CONTENT_TYPE, "application/json")],
+                r#"{"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]}}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5}}}"#,
+            )
+                .into_response()
+        }
+    })
+    .await;
+
+    let acc_free = make_account("free@gmail.com", "tok-free", "aicode-consumers");
+    let acc_pro = make_account("pro@gmail.com", "tok-pro", "aicode-consumers");
+    let (proxy_url, store, proxy_handle) =
+        start_proxy(up_url, vec![acc_free, acc_pro], tmp.clone()).await;
+    let client = reqwest::Client::new();
+
+    // 1. First request hits `free@gmail.com`, gets 403 location-ineligible, and fails over to `pro@gmail.com`.
+    let r1 = client
+        .post(format!("{proxy_url}/v1internal:generateContent"))
+        .header("content-type", "application/json")
+        .body(
+            json!({
+                "model": "gemini-3.8-flash-medium",
+                "project": "aicode-consumers",
+                "request": {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    {
+        let recorded = log.calls.lock().await;
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].auth.as_deref(), Some("Bearer tok-free"));
+        assert_eq!(recorded[1].auth.as_deref(), Some("Bearer tok-pro"));
+    }
+
+    // `free@gmail.com` must be temporarily cooled with LocationUnavailable, never banned/disabled.
+    {
+        let s = store.read().await;
+        let free = &s.accounts()[0];
+        assert_eq!(free.disabled_kind, None);
+        assert_eq!(
+            free.global_cooldown.as_ref().and_then(|c| c.cause),
+            Some(agy_proxy::store::CooldownCause::LocationUnavailable)
+        );
+    }
+
+    // 2. Subsequent request skips `free@gmail.com` directly while cooldown is active.
+    let r2 = client
+        .post(format!("{proxy_url}/v1internal:generateContent"))
+        .header("content-type", "application/json")
+        .body(
+            json!({
+                "model": "gemini-3.8-flash-medium",
+                "project": "aicode-consumers",
+                "request": {"contents": [{"role": "user", "parts": [{"text": "hi again"}]}]}
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    {
+        let recorded = log.calls.lock().await;
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(recorded[2].auth.as_deref(), Some("Bearer tok-pro"));
+    }
+
+    // 3. Once the VPN/location issue clears, `/_proxy/accounts/refresh` clears the typed cooldown immediately.
+    block_free.store(false, Ordering::SeqCst);
+    let refresh = client
+        .post(format!("{proxy_url}/_proxy/accounts/refresh"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refresh.status(), StatusCode::OK);
+    {
+        let s = store.read().await;
+        assert!(s.accounts()[0].global_cooldown.is_none());
+    }
+
+    let r3 = client
+        .post(format!("{proxy_url}/v1internal:generateContent"))
+        .header("content-type", "application/json")
+        .body(
+            json!({
+                "model": "gemini-3.8-flash-medium",
+                "project": "aicode-consumers",
+                "request": {"contents": [{"role": "user", "parts": [{"text": "back on free"}]}]}
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::OK);
+    {
+        let recorded = log.calls.lock().await;
+        assert_eq!(
+            recorded.last().unwrap().auth.as_deref(),
+            Some("Bearer tok-free")
+        );
+    }
+
+    proxy_handle.abort();
+    up_handle.abort();
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[tokio::test]
+async fn location_ineligible_403_on_all_accounts_returns_403_without_locking_pool() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "agy_proxy_loc_all_blocked_{}.json",
+        uuid::Uuid::new_v4()
+    ));
+    let blocked = Arc::new(AtomicBool::new(true));
+    let block_flag = Arc::clone(&blocked);
+
+    let (up_url, log, up_handle) = start_mock_upstream(move |_call: RecordedCall| {
+        let block_flag = Arc::clone(&block_flag);
+        async move {
+            if block_flag.load(Ordering::SeqCst) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    [(http::header::CONTENT_TYPE, "application/json")],
+                    r#"{"error":{"code":403,"message":"Your current account is not eligible for Gemini Code Assist for individuals because it is not currently available in your location.","status":"PERMISSION_DENIED"}}"#,
+                )
+                    .into_response();
+            }
+            (
+                StatusCode::OK,
+                [(http::header::CONTENT_TYPE, "application/json")],
+                r#"{"response":{"candidates":[{"content":{"parts":[{"text":"recovered"}]}}]}}"#,
+            )
+                .into_response()
+        }
+    })
+    .await;
+
+    let acc_a = make_account("a@gmail.com", "tok-a", "aicode-consumers");
+    let acc_b = make_account("b@gmail.com", "tok-b", "aicode-consumers");
+    let (proxy_url, store, proxy_handle) =
+        start_proxy(up_url, vec![acc_a, acc_b], tmp.clone()).await;
+    let client = reqwest::Client::new();
+
+    let r1 = client
+        .post(format!("{proxy_url}/v1internal:generateContent"))
+        .header("content-type", "application/json")
+        .body(
+            json!({
+                "model": "gemini-3.8-flash-medium",
+                "project": "aicode-consumers",
+                "request": {"contents": [{"role": "user", "parts": [{"text": "blocked"}]}]}
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::FORBIDDEN);
+    let body = r1.text().await.unwrap();
+    assert!(body.contains("not currently available in your location"));
+
+    // Both accounts were tried, and neither was locked out so disconnecting the VPN recovers immediately.
+    {
+        let recorded = log.calls.lock().await;
+        assert_eq!(recorded.len(), 2);
+        let s = store.read().await;
+        assert!(s.accounts()[0].global_cooldown.is_none());
+        assert!(s.accounts()[1].global_cooldown.is_none());
+        assert_eq!(s.accounts()[0].disabled_kind, None);
+        assert_eq!(s.accounts()[1].disabled_kind, None);
+    }
+
+    blocked.store(false, Ordering::SeqCst);
+    let r2 = client
+        .post(format!("{proxy_url}/v1internal:generateContent"))
+        .header("content-type", "application/json")
+        .body(
+            json!({
+                "model": "gemini-3.8-flash-medium",
+                "project": "aicode-consumers",
+                "request": {"contents": [{"role": "user", "parts": [{"text": "after vpn off"}]}]}
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+
+    proxy_handle.abort();
+    up_handle.abort();
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[tokio::test]
+async fn load_code_assist_location_ineligible_fails_over_without_verification_disable() {
+    let tmp = std::env::temp_dir().join(format!("agy_proxy_lca_loc_{}.json", uuid::Uuid::new_v4()));
+
+    let (up_url, log, up_handle) = start_mock_upstream(move |call: RecordedCall| async move {
+        if call.auth.as_deref() == Some("Bearer tok-free") {
+            return (
+                StatusCode::OK,
+                [(http::header::CONTENT_TYPE, "application/json")],
+                r#"{"ineligibleTiers":[{"reasonCode":"UNSUPPORTED_LOCATION","reasonMessage":"Your current account is not eligible for Gemini Code Assist for individuals because it is not currently available in your location."}]}"#,
+            )
+                .into_response();
+        }
+        (
+            StatusCode::OK,
+            [(http::header::CONTENT_TYPE, "application/json")],
+            r#"{"currentTier":{"id":"free-tier"},"paidTier":{"id":"g1-pro-tier"},"cloudaicompanionProject":"aicode-consumers"}"#,
+        )
+            .into_response()
+    })
+    .await;
+
+    let acc_free = make_account("free@gmail.com", "tok-free", "aicode-consumers");
+    let acc_pro = make_account("pro@gmail.com", "tok-pro", "aicode-consumers");
+    let (proxy_url, store, proxy_handle) =
+        start_proxy(up_url, vec![acc_free, acc_pro], tmp.clone()).await;
+    let client = reqwest::Client::new();
+
+    let resp = client
+        .post(format!("{proxy_url}/v1internal:loadCodeAssist"))
+        .header("content-type", "application/json")
+        .body(r#"{"metadata":{"ideType":"ANTIGRAVITY"}}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("g1-pro-tier"));
+
+    {
+        let recorded = log.calls.lock().await;
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].auth.as_deref(), Some("Bearer tok-free"));
+        assert_eq!(recorded[1].auth.as_deref(), Some("Bearer tok-pro"));
+        let s = store.read().await;
+        assert_eq!(s.accounts()[0].disabled_kind, None);
+        assert_eq!(
+            s.accounts()[0]
+                .global_cooldown
+                .as_ref()
+                .and_then(|c| c.cause),
+            Some(agy_proxy::store::CooldownCause::LocationUnavailable)
+        );
+    }
 
     proxy_handle.abort();
     up_handle.abort();

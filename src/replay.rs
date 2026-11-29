@@ -222,6 +222,37 @@ pub fn extract_current_tier_from_load_code_assist(body: &[u8]) -> Option<String>
     }
 }
 
+/// Extracts a transient location-ineligibility notice from a `loadCodeAssist` JSON response.
+pub fn extract_location_ineligible_from_load_code_assist(body: &[u8]) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_slice(body).ok()?;
+    if val.get("currentTier").is_some_and(|v| !v.is_null()) {
+        return None;
+    }
+    let ineligible = val.get("ineligibleTiers")?.as_array()?;
+    for tier in ineligible {
+        let code = tier
+            .get("reasonCode")
+            .or_else(|| tier.get("reason_code"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .trim();
+        let msg = tier
+            .get("reasonMessage")
+            .or_else(|| tier.get("validationMessage"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .trim();
+        if crate::detector::is_location_ineligible_text(code, msg) {
+            return Some(if !msg.is_empty() {
+                msg.to_owned()
+            } else {
+                code.to_owned()
+            });
+        }
+    }
+    None
+}
+
 /// Extracts an Antigravity eligibility / browser-verification notice from a `loadCodeAssist` JSON response.
 pub fn extract_verification_required_from_load_code_assist(body: &[u8]) -> Option<String> {
     let val: serde_json::Value = serde_json::from_slice(body).ok()?;
@@ -235,6 +266,12 @@ pub fn extract_verification_required_from_load_code_assist(body: &[u8]) -> Optio
             .or_else(|| tier.get("validation_url"))
             .and_then(|v| v.as_str())
             .and_then(crate::detector::extract_first_https_url);
+        let code = tier
+            .get("reasonCode")
+            .or_else(|| tier.get("reason_code"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .trim();
         let msg = tier
             .get("validationMessage")
             .or_else(|| tier.get("reasonMessage"))
@@ -243,6 +280,9 @@ pub fn extract_verification_required_from_load_code_assist(body: &[u8]) -> Optio
             .trim();
         if let Some(u) = url {
             return Some(format!("verify in browser: {u}"));
+        }
+        if crate::detector::is_location_ineligible_text(code, msg) {
+            continue;
         }
         let lower = msg.to_lowercase();
         if lower.contains("verify") || lower.contains("eligible") {
@@ -385,6 +425,25 @@ mod tests {
             extract_verification_required_from_load_code_assist(
                 br#"{"currentTier":{"id":"free-tier"},"ineligibleTiers":[{"validationUrl":"https://ignored"}]}"#
             ),
+            None
+        );
+    }
+
+    #[test]
+    fn extract_location_ineligible_does_not_trigger_verification_required() {
+        let body = br#"{"ineligibleTiers":[{"reasonCode":"UNSUPPORTED_LOCATION","reasonMessage":"Your current account is not eligible for Gemini Code Assist for individuals because it is not currently available in your location."}]}"#;
+        let loc = extract_location_ineligible_from_load_code_assist(body)
+            .expect("must extract location ineligibility");
+        assert!(loc.contains("not currently available in your location"));
+        assert_eq!(
+            extract_verification_required_from_load_code_assist(body),
+            None
+        );
+
+        // Ignored once `currentTier` is populated.
+        let active = br#"{"currentTier":{"id":"free-tier"},"ineligibleTiers":[{"reasonCode":"UNSUPPORTED_LOCATION","reasonMessage":"not currently available in your location"}]}"#;
+        assert_eq!(
+            extract_location_ineligible_from_load_code_assist(active),
             None
         );
     }

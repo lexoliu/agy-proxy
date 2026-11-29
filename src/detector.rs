@@ -918,6 +918,73 @@ pub fn is_account_disabled_http_error(status: StatusCode, body: &[u8]) -> Option
     None
 }
 
+/// Returns true when an upstream reason code or message indicates a transient
+/// geographic/location eligibility restriction rather than a ban or browser verification.
+pub fn is_location_ineligible_text(code_or_reason: &str, message: &str) -> bool {
+    if matches!(
+        code_or_reason.trim().to_ascii_uppercase().as_str(),
+        "UNSUPPORTED_LOCATION"
+            | "LOCATION_NOT_SUPPORTED"
+            | "INELIGIBLE_LOCATION"
+            | "REGION_NOT_SUPPORTED"
+            | "GEO_RESTRICTED"
+    ) {
+        return true;
+    }
+    let lower = message.to_ascii_lowercase();
+    lower.contains("not currently available in your location")
+        || lower.contains("not available in your location")
+        || lower.contains("not available in your country")
+        || lower.contains("not available in your region")
+        || lower.contains("unsupported location")
+        || lower.contains("location is not supported")
+}
+
+/// Returns Some(reason) when HTTP 403 indicates the account's tier is unavailable in
+/// the current network location (e.g. `free-tier` rejected behind a VPN exit IP).
+pub fn is_account_location_ineligible_http_error(
+    status: StatusCode,
+    body: &[u8],
+) -> Option<String> {
+    if status != StatusCode::FORBIDDEN {
+        return None;
+    }
+    let val = serde_json::from_slice::<Value>(body).ok()?;
+    let err = val.get("error").unwrap_or(&val);
+    let grpc_status = err
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    if !grpc_status.is_empty() && grpc_status != "PERMISSION_DENIED" {
+        return None;
+    }
+    let msg = err
+        .get("message")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .trim();
+    let detail_matched = err
+        .get("details")
+        .and_then(|d| d.as_array())
+        .is_some_and(|details| {
+            details.iter().any(|detail| {
+                let reason = detail
+                    .get("reason")
+                    .and_then(|r| r.as_str())
+                    .unwrap_or_default();
+                is_location_ineligible_text(reason, "")
+            })
+        });
+    if detail_matched || is_location_ineligible_text("", msg) {
+        return Some(if !msg.is_empty() {
+            msg.to_owned()
+        } else {
+            "account not available in current location".to_owned()
+        });
+    }
+    None
+}
+
 /// Returns false for IDE `User-Agent`s (`antigravity/<ver>` without `cli`/`aidev_client`),
 /// whose `fetchAvailableModels` responses carry a curated subset rather than the full
 /// account catalog; CLI and synthetic callers are treated as authoritative.
@@ -2265,6 +2332,36 @@ mod tests {
         assert_eq!(
             compute_session_key(&base, Some("gemini-4-carbon-high"), &compacted),
             k_gemini
+        );
+    }
+
+    #[test]
+    fn location_ineligible_403_detected_without_matching_ban_or_verification() {
+        let body = br#"{
+            "error": {
+                "code": 403,
+                "message": "Your current account is not eligible for Gemini Code Assist for individuals because it is not currently available in your location.",
+                "status": "PERMISSION_DENIED",
+                "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "UNSUPPORTED_LOCATION"}]
+            }
+        }"#;
+        let reason = is_account_location_ineligible_http_error(StatusCode::FORBIDDEN, body)
+            .expect("must classify location-ineligible 403");
+        assert!(reason.contains("not currently available in your location"));
+        assert!(is_account_disabled_http_error(StatusCode::FORBIDDEN, body).is_none());
+        assert!(is_account_verification_http_error(StatusCode::FORBIDDEN, body).is_none());
+
+        // Matches structured reason even if message omits the standard wording.
+        let reason_only = br#"{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"reason":"LOCATION_NOT_SUPPORTED"}]}}"#;
+        assert!(
+            is_account_location_ineligible_http_error(StatusCode::FORBIDDEN, reason_only).is_some()
+        );
+
+        // Non-403 or unrelated 403 must not match.
+        assert!(is_account_location_ineligible_http_error(StatusCode::BAD_REQUEST, body).is_none());
+        let unrelated = br#"{"error":{"code":403,"message":"Caller does not have permission","status":"PERMISSION_DENIED"}}"#;
+        assert!(
+            is_account_location_ineligible_http_error(StatusCode::FORBIDDEN, unrelated).is_none()
         );
     }
 }
