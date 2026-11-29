@@ -2,7 +2,10 @@
 name = "agy-proxy"
 version = "0.1.0"
 edition = "2024"
-description = "Fill-first multi-account Google Code Assist proxy with raw request replay and context-loss protection"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/lexoliu/agy-proxy"
+readme = "README.md"
+description = "Fill-first multi-account pool manager for Antigravity CLI with raw request passthrough and context-loss protection"
 
 [dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "tokio", "json", "query"] }
