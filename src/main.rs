@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, RwLock, watch};
 use tracing_subscriber::EnvFilter;
@@ -18,6 +18,9 @@ use agy_proxy::config::{
 use agy_proxy::detector::ContextWatermarkCache;
 use agy_proxy::error::ProxyError;
 use agy_proxy::oauth;
+use agy_proxy::pricing::{
+    WeeklyBucketReport, WeeklyEstimateKind, format_accounts_weekly_usd_summary, format_usd,
+};
 use agy_proxy::probe::{
     AccountProbeReport, AccountWarmupReport, PROBE_HTTP_TIMEOUT, probe_and_update_account,
     refresh_all_quotas,
@@ -27,9 +30,9 @@ use agy_proxy::proxy::{
     run_recovery_verifier_once,
 };
 use agy_proxy::store::{
-    AccountStore, AutoRefreshConfig, DisableKind, FiveHourWindowState, QuotaBucket, UsageTotals,
-    format_account_meta_line, format_duration_compact, format_quota_bar, format_tier_label,
-    now_unix,
+    AccountStore, AutoRefreshConfig, DisableKind, FiveHourWindowState, QuotaBucket, TokenCounters,
+    UsageTotals, format_account_meta_line, format_compact_tokens, format_duration_compact,
+    format_quota_bar, format_tier_label, is_weekly_bucket, now_unix,
 };
 
 const RECOVERY_POLL_INTERVAL: Duration = Duration::from_secs(60);
@@ -211,61 +214,17 @@ async fn run() -> Result<(), ProxyError> {
         }
 
         Command::Accounts { proxy_url, cached } => {
-            let base = proxy_url.trim_end_matches('/');
-            let mut warnings: Vec<String> = Vec::new();
-            let live_json: Option<serde_json::Value> = if cached {
-                let status_url = format!("{base}/_proxy/status");
-                send_live_control_json(http.get(&status_url).timeout(Duration::from_secs(2)))
-                    .await?
-            } else {
-                let refresh_url = format!("{base}/_proxy/accounts/refresh");
-                send_live_control_json(http.post(&refresh_url).timeout(Duration::from_secs(120)))
-                    .await?
-            };
-
-            let (items, auto_refresh_cfg): (Vec<AccountDisplayItem>, Option<AutoRefreshConfig>) =
-                if let Some(v) = live_json {
-                    if let Some(arr) = v.get("refresh_warnings").and_then(|w| w.as_array()) {
-                        warnings.extend(arr.iter().filter_map(|x| x.as_str().map(str::to_owned)));
-                    }
-                    let cfg = v
-                        .get("auto_refresh")
-                        .cloned()
-                        .and_then(|val| serde_json::from_value::<AutoRefreshConfig>(val).ok());
-                    let list = v
-                        .get("accounts")
-                        .cloned()
-                        .map(serde_json::from_value)
-                        .transpose()
-                        .map_err(|e| ProxyError::Control(format!("invalid accounts JSON: {e}")))?
-                        .unwrap_or_default();
-                    (list, cfg)
-                } else {
-                    let store = AccountStore::load(state_path).await?;
-                    let cfg = Some(store.auto_refresh().clone());
-                    let list = if !store.accounts().is_empty() && !cached {
-                        let store_arc = Arc::new(RwLock::new(store));
-                        let runtime_cfg = offline_runtime_config(
-                            cli.upstream,
-                            agy_bin,
-                            oauth_client_id,
-                            oauth_client_secret,
-                        );
-                        warnings = refresh_all_quotas(
-                            Arc::clone(&store_arc),
-                            http.clone(),
-                            &runtime_cfg,
-                            true,
-                        )
-                        .await;
-                        let guard = store_arc.read().await;
-                        AccountDisplayItem::from_store(&guard, now_unix())
-                    } else {
-                        AccountDisplayItem::from_store(&store, now_unix())
-                    };
-                    (list, cfg)
-                };
-
+            let (items, auto_refresh_cfg, warnings) = load_account_display_items(
+                &http,
+                &proxy_url,
+                cached,
+                state_path,
+                cli.upstream,
+                agy_bin,
+                oauth_client_id,
+                oauth_client_secret,
+            )
+            .await?;
             for w in &warnings {
                 eprintln!("warning: {w}");
             }
@@ -274,6 +233,39 @@ async fn run() -> Result<(), ProxyError> {
                 return Ok(());
             }
             print_accounts_view(&items, auto_refresh_cfg.as_ref(), now_unix());
+        }
+
+        Command::Usage {
+            target,
+            proxy_url,
+            cached,
+            json,
+        } => {
+            let (items, _auto_refresh_cfg, warnings) = load_account_display_items(
+                &http,
+                &proxy_url,
+                cached,
+                state_path,
+                cli.upstream,
+                agy_bin,
+                oauth_client_id,
+                oauth_client_secret,
+            )
+            .await?;
+            for w in &warnings {
+                eprintln!("warning: {w}");
+            }
+            if items.is_empty() {
+                println!("No accounts configured in {state_display}. Run `agy-proxy login`.");
+                return Ok(());
+            }
+            let selected = select_display_items(&items, target.as_deref())?;
+            if json {
+                let rendered = serde_json::to_string_pretty(&selected)?;
+                println!("{rendered}");
+            } else {
+                print_usage_breakdown_view(&selected, now_unix());
+            }
         }
 
         Command::Enable {
@@ -890,7 +882,98 @@ fn offline_runtime_config(
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[allow(clippy::too_many_arguments)]
+async fn load_account_display_items(
+    http: &reqwest::Client,
+    proxy_url: &str,
+    cached: bool,
+    state_path: std::path::PathBuf,
+    upstream: String,
+    agy_bin: String,
+    oauth_client_id: String,
+    oauth_client_secret: String,
+) -> Result<
+    (
+        Vec<AccountDisplayItem>,
+        Option<AutoRefreshConfig>,
+        Vec<String>,
+    ),
+    ProxyError,
+> {
+    let base = proxy_url.trim_end_matches('/');
+    let mut warnings: Vec<String> = Vec::new();
+    let live_json: Option<serde_json::Value> = if cached {
+        let status_url = format!("{base}/_proxy/status");
+        send_live_control_json(http.get(&status_url).timeout(Duration::from_secs(2))).await?
+    } else {
+        let refresh_url = format!("{base}/_proxy/accounts/refresh");
+        send_live_control_json(http.post(&refresh_url).timeout(Duration::from_secs(120))).await?
+    };
+
+    let (items, auto_refresh_cfg): (Vec<AccountDisplayItem>, Option<AutoRefreshConfig>) =
+        if let Some(v) = live_json {
+            if let Some(arr) = v.get("refresh_warnings").and_then(|w| w.as_array()) {
+                warnings.extend(arr.iter().filter_map(|x| x.as_str().map(str::to_owned)));
+            }
+            let cfg = v
+                .get("auto_refresh")
+                .cloned()
+                .and_then(|val| serde_json::from_value::<AutoRefreshConfig>(val).ok());
+            let list = v
+                .get("accounts")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| ProxyError::Control(format!("invalid accounts JSON: {e}")))?
+                .unwrap_or_default();
+            (list, cfg)
+        } else {
+            let store = AccountStore::load(state_path).await?;
+            let cfg = Some(store.auto_refresh().clone());
+            let list = if !store.accounts().is_empty() && !cached {
+                let store_arc = Arc::new(RwLock::new(store));
+                let runtime_cfg =
+                    offline_runtime_config(upstream, agy_bin, oauth_client_id, oauth_client_secret);
+                warnings =
+                    refresh_all_quotas(Arc::clone(&store_arc), http.clone(), &runtime_cfg, true)
+                        .await;
+                let guard = store_arc.read().await;
+                AccountDisplayItem::from_store(&guard, now_unix())
+            } else {
+                AccountDisplayItem::from_store(&store, now_unix())
+            };
+            (list, cfg)
+        };
+
+    Ok((items, auto_refresh_cfg, warnings))
+}
+
+fn select_display_items(
+    items: &[AccountDisplayItem],
+    target: Option<&str>,
+) -> Result<Vec<AccountDisplayItem>, ProxyError> {
+    let Some(t) = target else {
+        return Ok(items.to_vec());
+    };
+    if let Ok(idx) = t.parse::<usize>()
+        && let Some(item) = items.iter().find(|i| i.index == idx)
+    {
+        return Ok(vec![item.clone()]);
+    }
+    items
+        .iter()
+        .find(|i| {
+            i.email.eq_ignore_ascii_case(t)
+                || i.label
+                    .as_deref()
+                    .is_some_and(|l| l.eq_ignore_ascii_case(t))
+        })
+        .cloned()
+        .map(|i| vec![i])
+        .ok_or_else(|| ProxyError::AccountNotFound(t.to_owned()))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct AccountDisplayItem {
     index: usize,
     email: String,
@@ -907,10 +990,13 @@ struct AccountDisplayItem {
     usage: UsageTotals,
     #[serde(default)]
     quota_buckets: Vec<QuotaBucket>,
+    #[serde(default)]
+    weekly_reports: Vec<WeeklyBucketReport>,
 }
 
 impl AccountDisplayItem {
     fn from_store(store: &AccountStore, now: u64) -> Vec<Self> {
+        let overrides = store.pricing_overrides();
         store
             .accounts()
             .iter()
@@ -925,6 +1011,7 @@ impl AccountDisplayItem {
                 status: acc.status_summary_at(now),
                 usage: acc.usage.clone(),
                 quota_buckets: acc.quota_buckets.clone(),
+                weekly_reports: acc.weekly_bucket_reports(overrides),
             })
             .collect()
     }
@@ -1038,19 +1125,79 @@ fn format_styled_meta(item: &AccountDisplayItem, now: u64, s: &AnsiStyle) -> Str
     format!("  {}", s.dim(&styled_parts.join(" · ")))
 }
 
-fn print_accounts_view(
+fn format_bucket_bar_line(
+    bucket: &QuotaBucket,
+    bucket_width: usize,
+    now: u64,
+    usd_suffix: Option<&str>,
+    s: &AnsiStyle,
+) -> String {
+    let frac = bucket.remaining_fraction.clamp(0.0, 1.0);
+    let pct = frac * 100.0;
+    let (icon, icon_code) = if bucket.bucket_id.starts_with("gemini") {
+        ("✦", "36")
+    } else {
+        ("◈", "35")
+    };
+    let (bar_color, pct_color) = if frac >= 0.60 {
+        ("32", "1;32")
+    } else if frac >= 0.20 {
+        ("33", "1;33")
+    } else {
+        ("31", "1;31")
+    };
+    let bar = format_quota_bar(frac);
+    let split = bar.find('░').unwrap_or(bar.len());
+    let (filled, empty) = bar.split_at(split);
+    let bar_rendered = format!(
+        "{}{}",
+        if filled.is_empty() {
+            String::new()
+        } else {
+            s.paint(bar_color, filled)
+        },
+        if empty.is_empty() {
+            String::new()
+        } else {
+            s.paint("90", empty)
+        },
+    );
+    let name = s.bold(&format!("{:<bucket_width$}", bucket.bucket_id));
+    let reset = format_bucket_reset(bucket, now, frac <= 0.0, s);
+    let suffix = usd_suffix
+        .map(|text| format!("  {} {text}", s.dim("·")))
+        .unwrap_or_default();
+    format!(
+        "  {} {name}  {bar_rendered} {}  {reset}{suffix}",
+        s.paint(icon_code, icon),
+        s.paint(pct_color, &format!("{pct:5.1}%")),
+    )
+}
+
+fn format_styled_weekly_usd(report: &WeeklyBucketReport, s: &AnsiStyle) -> Option<String> {
+    let raw = format_accounts_weekly_usd_summary(report)?;
+    Some(match report.kind {
+        WeeklyEstimateKind::ActualExhausted => s.paint("1;36", &raw),
+        WeeklyEstimateKind::Extrapolated => s.paint("36", &raw),
+        WeeklyEstimateKind::Pending | WeeklyEstimateKind::Empty => s.dim(&raw),
+    })
+}
+
+fn render_accounts_view(
     items: &[AccountDisplayItem],
     auto_refresh: Option<&AutoRefreshConfig>,
     now: u64,
-) {
-    let s = AnsiStyle::detect();
+    s: &AnsiStyle,
+) -> String {
+    let mut lines = Vec::new();
     if let Some(cfg) = auto_refresh {
         let line = format_auto_refresh_summary(cfg);
         if cfg.enabled {
-            println!("{}\n", s.paint("32", &line));
+            lines.push(s.paint("32", &line));
         } else {
-            println!("{}\n", s.dim(&line));
+            lines.push(s.dim(&line));
         }
+        lines.push(String::new());
     }
     let bucket_width = items
         .iter()
@@ -1062,7 +1209,7 @@ fn print_accounts_view(
 
     for (pos, item) in items.iter().enumerate() {
         if pos > 0 {
-            println!();
+            lines.push(String::new());
         }
         let idx_tag = s.paint("36", &format!("[{}]", item.index));
         let email = s.bold(&item.email);
@@ -1071,65 +1218,385 @@ fn print_accounts_view(
             .as_deref()
             .map(|l| format!(" {}", s.dim(&format!("[{l}]"))))
             .unwrap_or_default();
-        let status = format_status_badge(&item.status, &s);
-        let tier = format_tier_badge(item.account_tier.as_deref(), &s);
-        println!("{idx_tag} {email}{tier}{label}  {status}");
+        let status = format_status_badge(&item.status, s);
+        let tier = format_tier_badge(item.account_tier.as_deref(), s);
+        lines.push(format!("{idx_tag} {email}{tier}{label}  {status}"));
 
         if item.quota_buckets.is_empty() {
             if item.status.starts_with("NEEDS_VERIFICATION") {
-                println!(
+                lines.push(format!(
                     "  {}",
                     s.paint(
                         "35",
                         "○ browser verification required before quota can be fetched"
                     )
-                );
+                ));
             } else {
-                println!("  {}", s.dim("○ quota not yet observed"));
+                lines.push(format!("  {}", s.dim("○ quota not yet observed")));
             }
         } else {
             for b in &item.quota_buckets {
-                let frac = b.remaining_fraction.clamp(0.0, 1.0);
-                let pct = frac * 100.0;
-                let (icon, icon_code) = if b.bucket_id.starts_with("gemini") {
-                    ("✦", "36")
-                } else {
-                    ("◈", "35")
-                };
-                let (bar_color, pct_color) = if frac >= 0.60 {
-                    ("32", "1;32")
-                } else if frac >= 0.20 {
-                    ("33", "1;33")
-                } else {
-                    ("31", "1;31")
-                };
-                let bar = format_quota_bar(frac);
-                let split = bar.find('░').unwrap_or(bar.len());
-                let (filled, empty) = bar.split_at(split);
-                let bar_rendered = format!(
-                    "{}{}",
-                    if filled.is_empty() {
-                        String::new()
-                    } else {
-                        s.paint(bar_color, filled)
-                    },
-                    if empty.is_empty() {
-                        String::new()
-                    } else {
-                        s.paint("90", empty)
-                    },
-                );
-                let name = s.bold(&format!("{:<bucket_width$}", b.bucket_id));
-                let reset = format_bucket_reset(b, now, frac <= 0.0, &s);
-                println!(
-                    "  {} {name}  {bar_rendered} {}  {reset}",
-                    s.paint(icon_code, icon),
-                    s.paint(pct_color, &format!("{pct:5.1}%")),
-                );
+                let usd_suffix = is_weekly_bucket(&b.bucket_id)
+                    .then(|| {
+                        item.weekly_reports
+                            .iter()
+                            .find(|r| r.bucket_id == b.bucket_id)
+                            .and_then(|r| format_styled_weekly_usd(r, s))
+                    })
+                    .flatten();
+                lines.push(format_bucket_bar_line(
+                    b,
+                    bucket_width,
+                    now,
+                    usd_suffix.as_deref(),
+                    s,
+                ));
             }
         }
-        println!("{}", format_styled_meta(item, now, &s));
+        lines.push(format_styled_meta(item, now, s));
     }
+    lines.join("\n")
+}
+
+fn print_accounts_view(
+    items: &[AccountDisplayItem],
+    auto_refresh: Option<&AutoRefreshConfig>,
+    now: u64,
+) {
+    let s = AnsiStyle::detect();
+    println!("{}", render_accounts_view(items, auto_refresh, now, &s));
+}
+
+fn format_token_summary_line(c: &TokenCounters, prefix: &str) -> String {
+    format!(
+        "{prefix}{} total (non-cached {} · in {} · cache {} · out {} · think {} · reqs {})",
+        format_compact_tokens(c.total_tokens()),
+        format_compact_tokens(c.non_cached_tokens()),
+        format_compact_tokens(c.input_tokens),
+        format_compact_tokens(c.cached_tokens),
+        format_compact_tokens(c.output_tokens),
+        format_compact_tokens(c.thoughts_tokens),
+        c.requests,
+    )
+}
+
+fn format_est_token_summary_line(c: &TokenCounters) -> String {
+    format!(
+        "~{} total (non-cached ~{} · in ~{} · cache ~{} · out ~{} · think ~{})",
+        format_compact_tokens(c.total_tokens()),
+        format_compact_tokens(c.non_cached_tokens()),
+        format_compact_tokens(c.input_tokens),
+        format_compact_tokens(c.cached_tokens),
+        format_compact_tokens(c.output_tokens),
+        format_compact_tokens(c.thoughts_tokens),
+    )
+}
+
+fn render_usage_breakdown_view(items: &[AccountDisplayItem], now: u64, s: &AnsiStyle) -> String {
+    let mut lines = Vec::new();
+    let bucket_width = items
+        .iter()
+        .flat_map(|item| item.weekly_reports.iter())
+        .map(|r| r.bucket_id.len())
+        .max()
+        .unwrap_or(13)
+        .max(13);
+
+    for (pos, item) in items.iter().enumerate() {
+        if pos > 0 {
+            lines.push(String::new());
+        }
+        let idx_tag = s.paint("36", &format!("[{}]", item.index));
+        let email = s.bold(&item.email);
+        let label = item
+            .label
+            .as_deref()
+            .map(|l| format!(" {}", s.dim(&format!("[{l}]"))))
+            .unwrap_or_default();
+        let status = format_status_badge(&item.status, s);
+        let tier = format_tier_badge(item.account_tier.as_deref(), s);
+        lines.push(format!("{idx_tag} {email}{tier}{label}  {status}"));
+
+        if item.weekly_reports.is_empty() {
+            lines.push(format!(
+                "  {}",
+                s.dim("○ no weekly quota buckets or usage observed yet")
+            ));
+        } else {
+            for r in &item.weekly_reports {
+                let bucket = item
+                    .quota_buckets
+                    .iter()
+                    .find(|b| b.bucket_id == r.bucket_id)
+                    .cloned()
+                    .unwrap_or(QuotaBucket {
+                        bucket_id: r.bucket_id.clone(),
+                        group_name: String::new(),
+                        remaining_fraction: r.remaining_fraction,
+                        reset_at_unix: r.reset_at_unix,
+                        updated_at_unix: 0,
+                    });
+                let usd_suffix = format_styled_weekly_usd(r, s);
+                lines.push(format_bucket_bar_line(
+                    &bucket,
+                    bucket_width,
+                    now,
+                    usd_suffix.as_deref(),
+                    s,
+                ));
+
+                let plus = if r.unpriced_tokens > 0 { "+" } else { "" };
+                match r.kind {
+                    WeeklyEstimateKind::Empty => {
+                        lines.push(format!(
+                            "    {}",
+                            s.dim("(no proxy usage recorded in this weekly cycle)")
+                        ));
+                    }
+                    WeeklyEstimateKind::ActualExhausted => {
+                        lines.push(format!(
+                            "    {}  {}",
+                            s.dim("mode:     "),
+                            s.paint(
+                                "1;36",
+                                "actual (100% exhausted, full cycle tracked — no extrapolation)"
+                            )
+                        ));
+                        let actual_usd = r.weekly_usd.unwrap_or(r.used_usd);
+                        lines.push(format!(
+                            "    {}  {}{plus} actual",
+                            s.dim("API USD:  "),
+                            s.bold(&format_usd(actual_usd)),
+                        ));
+                        lines.push(format!(
+                            "    {}  {}",
+                            s.dim("actual:   "),
+                            format_token_summary_line(&r.used_tokens, ""),
+                        ));
+                    }
+                    WeeklyEstimateKind::Extrapolated => {
+                        let base_pct = r.baseline_fraction.unwrap_or(1.0) * 100.0;
+                        let sync_pct = r.synced_fraction.unwrap_or(r.remaining_fraction) * 100.0;
+                        let drop_pct = r.observed_fraction_drop * 100.0;
+                        let cycle_scope = if r.full_cycle_observed {
+                            "full cycle"
+                        } else {
+                            "partial cycle"
+                        };
+                        let mode_desc = format!(
+                            "extrapolated ({cycle_scope}: {base_pct:.1}% -> {sync_pct:.1}%, Δ{drop_pct:.1}% observed)"
+                        );
+                        lines.push(format!("    {}  {mode_desc}", s.dim("mode:     ")));
+
+                        if let Some(wk_usd) = r.weekly_usd {
+                            let usd_line = if r.exhausted {
+                                format!(
+                                    "~{}{plus}/wk ({}{plus} tracked across {drop_pct:.0}%, exhausted)",
+                                    format_usd(wk_usd),
+                                    format_usd(r.used_usd),
+                                )
+                            } else {
+                                let rem_usd = r.remaining_usd.unwrap_or(0.0);
+                                let verb = if r.full_cycle_observed {
+                                    "used"
+                                } else {
+                                    "tracked"
+                                };
+                                format!(
+                                    "~{}{plus}/wk ({verb} {}{plus} · ~{} left)",
+                                    format_usd(wk_usd),
+                                    format_usd(r.used_usd),
+                                    format_usd(rem_usd),
+                                )
+                            };
+                            lines.push(format!("    {}  {usd_line}", s.dim("API USD:  ")));
+                        }
+
+                        let used_label = if r.full_cycle_observed {
+                            "used:     "
+                        } else {
+                            "tracked:  "
+                        };
+                        lines.push(format!(
+                            "    {}  {}",
+                            s.dim(used_label),
+                            format_token_summary_line(&r.used_tokens, ""),
+                        ));
+                        if let Some(ref wk_tok) = r.weekly_tokens {
+                            lines.push(format!(
+                                "    {}  {}",
+                                s.dim("est./wk:  "),
+                                format_est_token_summary_line(wk_tok),
+                            ));
+                        }
+                        if !r.exhausted
+                            && let Some(ref rem_tok) = r.remaining_tokens
+                        {
+                            lines.push(format!(
+                                "    {}  {}",
+                                s.dim("est. left:"),
+                                format_est_token_summary_line(rem_tok),
+                            ));
+                        }
+                    }
+                    WeeklyEstimateKind::Pending => {
+                        lines.push(format!(
+                            "    {}  {}",
+                            s.dim("mode:     "),
+                            s.dim("pending extrapolation (<0.5% quota drop synced)")
+                        ));
+                        if r.used_usd > 0.0 {
+                            lines.push(format!(
+                                "    {}  {}{plus} used",
+                                s.dim("API USD:  "),
+                                format_usd(r.used_usd),
+                            ));
+                        }
+                        lines.push(format!(
+                            "    {}  {}",
+                            s.dim("used:     "),
+                            format_token_summary_line(&r.used_tokens, ""),
+                        ));
+                    }
+                }
+
+                if r.unpriced_tokens > 0 {
+                    lines.push(format!(
+                        "    {}  unpriced models excluded from USD: {} ({} tokens)",
+                        s.paint("33", "note:     "),
+                        r.unpriced_models.join(", "),
+                        format_compact_tokens(r.unpriced_tokens),
+                    ));
+                }
+
+                if !r.models.is_empty() {
+                    let show_sole = r.kind == WeeklyEstimateKind::Extrapolated && !r.exhausted;
+                    let model_w = r
+                        .models
+                        .iter()
+                        .map(|m| m.model.len())
+                        .max()
+                        .unwrap_or(5)
+                        .max(5);
+                    if show_sole {
+                        lines.push(format!(
+                            "    {}",
+                            s.dim(&format!(
+                                "{:<model_w$}  {:>5}  {:>8}  {:>9}  {:>8}  {:>8}  {:>7}  {:>7}  {:>8}  {:>5}  {}",
+                                "model",
+                                "reqs",
+                                "total",
+                                "non-cache",
+                                "in",
+                                "cache",
+                                "out",
+                                "think",
+                                "API USD",
+                                "share",
+                                "sole-model (left / wk)",
+                            ))
+                        ));
+                    } else {
+                        lines.push(format!(
+                            "    {}",
+                            s.dim(&format!(
+                                "{:<model_w$}  {:>5}  {:>8}  {:>9}  {:>8}  {:>8}  {:>7}  {:>7}  {:>8}  {:>5}",
+                                "model",
+                                "reqs",
+                                "total",
+                                "non-cache",
+                                "in",
+                                "cache",
+                                "out",
+                                "think",
+                                "API USD",
+                                "share",
+                            ))
+                        ));
+                    }
+                    for m in &r.models {
+                        let usd_col = m
+                            .used_usd
+                            .map(format_usd)
+                            .unwrap_or_else(|| "unpriced".to_owned());
+                        let share_col = m
+                            .cost_share
+                            .map(|sh| format!("{:4.0}%", sh * 100.0))
+                            .unwrap_or_else(|| "   -".to_owned());
+                        if show_sole {
+                            let sole_col =
+                                match (m.sole_model_remaining_tokens, m.sole_model_weekly_tokens) {
+                                    (Some(rem), Some(wk)) => format!(
+                                        "~{} / ~{}",
+                                        format_compact_tokens(rem),
+                                        format_compact_tokens(wk),
+                                    ),
+                                    _ => "-".to_owned(),
+                                };
+                            lines.push(format!(
+                                "    {:<model_w$}  {:>5}  {:>8}  {:>9}  {:>8}  {:>8}  {:>7}  {:>7}  {:>8}  {:>5}  {sole_col}",
+                                m.model,
+                                m.tokens.requests,
+                                format_compact_tokens(m.tokens.total_tokens()),
+                                format_compact_tokens(m.tokens.non_cached_tokens()),
+                                format_compact_tokens(m.tokens.input_tokens),
+                                format_compact_tokens(m.tokens.cached_tokens),
+                                format_compact_tokens(m.tokens.output_tokens),
+                                format_compact_tokens(m.tokens.thoughts_tokens),
+                                usd_col,
+                                share_col,
+                            ));
+                        } else {
+                            lines.push(format!(
+                                "    {:<model_w$}  {:>5}  {:>8}  {:>9}  {:>8}  {:>8}  {:>7}  {:>7}  {:>8}  {:>5}",
+                                m.model,
+                                m.tokens.requests,
+                                format_compact_tokens(m.tokens.total_tokens()),
+                                format_compact_tokens(m.tokens.non_cached_tokens()),
+                                format_compact_tokens(m.tokens.input_tokens),
+                                format_compact_tokens(m.tokens.cached_tokens),
+                                format_compact_tokens(m.tokens.output_tokens),
+                                format_compact_tokens(m.tokens.thoughts_tokens),
+                                usd_col,
+                                share_col,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        let lifetime_total = item
+            .usage
+            .input_tokens
+            .saturating_add(item.usage.cached_tokens)
+            .saturating_add(item.usage.output_tokens)
+            .saturating_add(item.usage.thoughts_tokens);
+        let lifetime_non_cached = item
+            .usage
+            .input_tokens
+            .saturating_add(item.usage.output_tokens)
+            .saturating_add(item.usage.thoughts_tokens);
+        lines.push(format!(
+            "  {}",
+            s.dim(&format!(
+                "lifetime: reqs={} total={} (non-cached {} · in={} cache={} out={} think={})",
+                item.usage.requests,
+                format_compact_tokens(lifetime_total),
+                format_compact_tokens(lifetime_non_cached),
+                format_compact_tokens(item.usage.input_tokens),
+                format_compact_tokens(item.usage.cached_tokens),
+                format_compact_tokens(item.usage.output_tokens),
+                format_compact_tokens(item.usage.thoughts_tokens),
+            ))
+        ));
+    }
+    lines.join("\n")
+}
+
+fn print_usage_breakdown_view(items: &[AccountDisplayItem], now: u64) {
+    let s = AnsiStyle::detect();
+    println!("{}", render_usage_breakdown_view(items, now, &s));
 }
 
 fn build_http_client() -> Result<reqwest::Client, ProxyError> {
@@ -1579,5 +2046,160 @@ mod tests {
             format_tier_badge(Some("standard-tier"), &colored),
             " \u{1b}[36m[STANDARD]\u{1b}[0m"
         );
+    }
+
+    #[test]
+    fn usage_cli_parses_optional_target_and_flags() {
+        let parsed = Cli::try_parse_from(["agy-proxy", "usage", "0", "--cached", "--json"])
+            .unwrap()
+            .command;
+        match parsed {
+            Command::Usage {
+                target,
+                cached,
+                json,
+                ..
+            } => {
+                assert_eq!(target.as_deref(), Some("0"));
+                assert!(cached);
+                assert!(json);
+            }
+            other => panic!("expected Usage command, got {other:?}"),
+        }
+
+        let all = Cli::try_parse_from(["agy-proxy", "usage"]).unwrap().command;
+        match all {
+            Command::Usage {
+                target,
+                cached,
+                json,
+                ..
+            } => {
+                assert_eq!(target, None);
+                assert!(!cached);
+                assert!(!json);
+            }
+            other => panic!("expected Usage command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn accounts_and_usage_views_render_api_usd_and_token_breakdowns() {
+        use agy_proxy::pricing::evaluate_weekly_bucket;
+        use agy_proxy::store::WeeklyCycleUsage;
+        use std::collections::BTreeMap;
+
+        let now = 1_700_000_000u64;
+        let overrides = BTreeMap::new();
+        let plain = AnsiStyle { color: false };
+
+        let b_in_progress = QuotaBucket {
+            bucket_id: "gemini-weekly".to_owned(),
+            group_name: "Gemini".to_owned(),
+            remaining_fraction: 0.75,
+            reset_at_unix: Some(now + 4 * 86_400),
+            updated_at_unix: now,
+        };
+        let mut neon_map = BTreeMap::new();
+        neon_map.insert(
+            "gemini-4-neon-high".to_owned(),
+            TokenCounters {
+                requests: 10,
+                input_tokens: 1_000_000,
+                cached_tokens: 20_000_000,
+                output_tokens: 100_000,
+                thoughts_tokens: 100_000,
+            },
+        );
+        let in_prog_tracker = WeeklyCycleUsage {
+            reset_at_unix: Some(now + 4 * 86_400),
+            baseline_fraction: Some(1.0),
+            baseline_by_model: BTreeMap::new(),
+            synced_fraction: Some(0.75),
+            synced_at_unix: Some(now),
+            synced_by_model: neon_map.clone(),
+            by_model: neon_map,
+        };
+        let r_in_prog = evaluate_weekly_bucket(&b_in_progress, Some(&in_prog_tracker), &overrides);
+
+        let b_exhausted = QuotaBucket {
+            bucket_id: "gemini-weekly".to_owned(),
+            group_name: "Gemini".to_owned(),
+            remaining_fraction: 0.0,
+            reset_at_unix: Some(now + 2 * 86_400),
+            updated_at_unix: now,
+        };
+        let mut carbon_map = BTreeMap::new();
+        carbon_map.insert(
+            "gemini-4-carbon-high".to_owned(),
+            TokenCounters {
+                requests: 20,
+                input_tokens: 2_000_000,
+                cached_tokens: 40_000_000,
+                output_tokens: 500_000,
+                thoughts_tokens: 500_000,
+            },
+        );
+        let exhausted_tracker = WeeklyCycleUsage {
+            reset_at_unix: Some(now + 2 * 86_400),
+            baseline_fraction: Some(1.0),
+            baseline_by_model: BTreeMap::new(),
+            synced_fraction: Some(0.0),
+            synced_at_unix: Some(now),
+            synced_by_model: carbon_map.clone(),
+            by_model: carbon_map,
+        };
+        let r_exhausted =
+            evaluate_weekly_bucket(&b_exhausted, Some(&exhausted_tracker), &overrides);
+
+        let items = vec![
+            AccountDisplayItem {
+                index: 0,
+                email: "inprog@example.com".to_owned(),
+                label: None,
+                account_tier: Some("free-tier+g1-ultra-tier".to_owned()),
+                project_id: "proj-a".to_owned(),
+                expires_at_unix: now + 3_600,
+                status: "READY".to_owned(),
+                usage: UsageTotals::default(),
+                quota_buckets: vec![b_in_progress],
+                weekly_reports: vec![r_in_prog],
+            },
+            AccountDisplayItem {
+                index: 1,
+                email: "full@example.com".to_owned(),
+                label: Some("main".to_owned()),
+                account_tier: Some("free-tier+g1-pro-tier".to_owned()),
+                project_id: "proj-b".to_owned(),
+                expires_at_unix: now + 3_600,
+                status: "QUOTA_COOLDOWN [group:gemini=2d]".to_owned(),
+                usage: UsageTotals::default(),
+                quota_buckets: vec![b_exhausted],
+                weekly_reports: vec![r_exhausted],
+            },
+        ];
+
+        let accounts_out = render_accounts_view(&items, None, now, &plain);
+        assert!(
+            accounts_out.contains("~$36.00/wk (used $9.00, ~$27.00 left)"),
+            "accounts view should show extrapolated API USD:\n{accounts_out}"
+        );
+        assert!(
+            accounts_out.contains("actual $36.00"),
+            "accounts view should show actual API USD on exhausted full cycle:\n{accounts_out}"
+        );
+
+        let usage_out = render_usage_breakdown_view(&items, now, &plain);
+        assert!(usage_out.contains("gemini-4-neon-high"));
+        assert!(usage_out.contains("sole-model (left / wk)"));
+        assert!(usage_out.contains("est. left:"));
+        assert!(usage_out.contains("gemini-4-carbon-high"));
+        assert!(
+            usage_out.contains("actual (100% exhausted, full cycle tracked — no extrapolation)")
+        );
+
+        let only_main = select_display_items(&items, Some("main")).unwrap();
+        assert_eq!(only_main.len(), 1);
+        assert_eq!(only_main[0].email, "full@example.com");
     }
 }

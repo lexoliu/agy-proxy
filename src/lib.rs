@@ -2,6 +2,7 @@ pub mod config;
 pub mod detector;
 pub mod error;
 pub mod oauth;
+pub mod pricing;
 pub mod probe;
 pub mod proxy;
 pub mod replay;

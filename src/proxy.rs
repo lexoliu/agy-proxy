@@ -27,6 +27,7 @@ use crate::detector::{
 };
 use crate::error::{ProxyError, format_reqwest_error};
 use crate::oauth::refresh_access_token;
+use crate::pricing::WeeklyBucketReport;
 use crate::probe::{
     AccountWarmupReport, ProbeVerdict, WarmupVerdict, probe_and_update_account, refresh_all_quotas,
     warmup_account_five_hour_window,
@@ -199,6 +200,8 @@ struct AccountStatusItem {
     disabled_reason: Option<String>,
     usage: UsageTotals,
     quota_buckets: Vec<QuotaBucket>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    weekly_reports: Vec<WeeklyBucketReport>,
 }
 
 /// Builds the Axum router with proxy control routes and catch-all upstream passthrough.
@@ -577,6 +580,7 @@ pub async fn run_recovery_verifier_once(state: &AppState) {
 async fn build_status_json(state: &AppState, refresh_warnings: Vec<String>) -> serde_json::Value {
     let now = now_unix();
     let store = state.store.read().await;
+    let pricing_overrides = store.pricing_overrides();
     let items: Vec<AccountStatusItem> = store
         .accounts()
         .iter()
@@ -596,6 +600,7 @@ async fn build_status_json(state: &AppState, refresh_warnings: Vec<String>) -> s
             disabled_reason: acc.disabled_reason.clone(),
             usage: acc.usage.clone(),
             quota_buckets: acc.quota_buckets.clone(),
+            weekly_reports: acc.weekly_bucket_reports(pricing_overrides),
         })
         .collect();
     json!({
@@ -2720,6 +2725,7 @@ mod tests {
             disabled_reason: None,
             usage: UsageTotals::default(),
             quota_buckets: Vec::new(),
+            weekly_reports: Vec::new(),
         };
 
         let with_tier = serde_json::to_value(item(Some("free-tier+g1-pro-tier".to_owned())))

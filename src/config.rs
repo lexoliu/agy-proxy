@@ -154,6 +154,24 @@ pub enum Command {
         cached: bool,
     },
 
+    /// Show per-account weekly token breakdown, API USD equivalent, and extrapolated or actual capacity.
+    Usage {
+        /// Optional account email, label, or 0-based index (shows all accounts when omitted).
+        target: Option<String>,
+
+        /// Base URL of a running `agy-proxy serve` instance for live in-memory state.
+        #[arg(long, env = "AGY_PROXY_URL", default_value = "http://127.0.0.1:18787")]
+        proxy_url: String,
+
+        /// Show cached state without fetching live quota from upstream.
+        #[arg(long)]
+        cached: bool,
+
+        /// Emit machine-readable JSON instead of the formatted breakdown table.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Re-enable a disabled or cooled-down account (clears active quota cooldowns by default).
     Enable {
         /// Account email or 0-based index.

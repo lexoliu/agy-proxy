@@ -57,6 +57,7 @@ fn make_account(email: &str, token: &str, project_id: &str) -> AccountRecord {
         unsupported_models: std::collections::BTreeSet::new(),
         account_tier: None,
         five_hour_window_until: BTreeMap::new(),
+        weekly_usage: BTreeMap::new(),
     }
 }
 
@@ -3954,6 +3955,160 @@ async fn proactive_oauth_refresh_transport_error_reuses_still_unexpired_token() 
     let calls = log.calls.lock().await;
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].auth.as_deref(), Some("Bearer tok-still-valid"));
+
+    proxy_handle.abort();
+    up_handle.abort();
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[tokio::test]
+async fn status_endpoint_reports_weekly_api_usd_and_token_breakdown() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = std::env::temp_dir().join(format!("agy_proxy_test_{}.json", uuid::Uuid::new_v4()));
+
+    let quota_step = Arc::new(AtomicUsize::new(0));
+    let quota_step_up = Arc::clone(&quota_step);
+
+    let (upstream_url, _log, up_handle) = start_mock_upstream(move |call| {
+        let step_ref = Arc::clone(&quota_step_up);
+        async move {
+            if call.path_and_query.contains("retrieveUserQuotaSummary") {
+                let n = step_ref.fetch_add(1, Ordering::SeqCst);
+                let frac = match n {
+                    0 => 1.0,
+                    1 => 0.80,
+                    _ => 0.0,
+                };
+                return Response::new(Body::from(
+                    json!({
+                        "groups": [{
+                            "displayName": "Gemini",
+                            "buckets": [{
+                                "bucketId": "gemini-weekly",
+                                "remainingFraction": frac,
+                                "resetTime": "2099-01-08T00:00:00Z"
+                            }]
+                        }]
+                    })
+                    .to_string(),
+                ));
+            }
+            if call.path_and_query.contains("generateContent") {
+                // 1M non-cached input + 10M cached + 0.5M output+think on Carbon = $16.00 standard API.
+                return Response::new(Body::from(
+                    json!({
+                        "response": {
+                            "candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
+                            "usageMetadata": {
+                                "promptTokenCount": 11_000_000,
+                                "cachedContentTokenCount": 10_000_000,
+                                "candidatesTokenCount": 200_000,
+                                "thoughtsTokenCount": 300_000
+                            }
+                        }
+                    })
+                    .to_string(),
+                ));
+            }
+            Response::new(Body::from("{}"))
+        }
+    })
+    .await;
+
+    let store = Arc::new(RwLock::new(AccountStore::new(
+        tmp.clone(),
+        vec![make_account("a@gmail.com", "tok-a", "proj-a")],
+    )));
+    let state = test_app_state(
+        upstream_url,
+        "agy".to_owned(),
+        Arc::clone(&store),
+        ControlHandles::default(),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let proxy_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(state)).await;
+    });
+
+    let client = reqwest::Client::new();
+
+    // 1. Observe initial 100% weekly quota.
+    let r0 = client
+        .post(format!("http://{addr}/v1internal:retrieveUserQuotaSummary"))
+        .header("content-type", "application/json")
+        .body(r#"{"project":"proj-a"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r0.status(), StatusCode::OK);
+
+    // 2. Run one generation turn on gemini-4-carbon-high ($16.00 standard API value).
+    let r1 = client
+        .post(format!("http://{addr}/v1internal:generateContent"))
+        .header("content-type", "application/json")
+        .body(
+            json!({
+                "model": "gemini-4-carbon-high",
+                "project": "proj-a",
+                "request": {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+
+    // 3. Observe 80% remaining (20% consumed => $80.00/wk extrapolated, $64.00 left).
+    let r2 = client
+        .post(format!("http://{addr}/v1internal:retrieveUserQuotaSummary"))
+        .header("content-type", "application/json")
+        .body(r#"{"project":"proj-a"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+
+    let st1: serde_json::Value = client
+        .get(format!("http://{addr}/_proxy/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let wr1 = &st1["accounts"][0]["weekly_reports"][0];
+    assert_eq!(wr1["bucket_id"], "gemini-weekly");
+    assert_eq!(wr1["kind"], "extrapolated");
+    assert!((wr1["weekly_usd"].as_f64().unwrap() - 80.0).abs() < 1e-6);
+    assert!((wr1["remaining_usd"].as_f64().unwrap() - 64.0).abs() < 1e-6);
+    assert_eq!(wr1["models"][0]["model"], "gemini-4-carbon-high");
+
+    // 4. Observe 0% remaining => actual_exhausted with no extrapolation ($16.00 actual).
+    let r3 = client
+        .post(format!("http://{addr}/v1internal:retrieveUserQuotaSummary"))
+        .header("content-type", "application/json")
+        .body(r#"{"project":"proj-a"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::OK);
+
+    let st2: serde_json::Value = client
+        .get(format!("http://{addr}/_proxy/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let wr2 = &st2["accounts"][0]["weekly_reports"][0];
+    assert_eq!(wr2["kind"], "actual_exhausted");
+    assert!((wr2["weekly_usd"].as_f64().unwrap() - 16.0).abs() < 1e-6);
+    assert_eq!(wr2["remaining_usd"].as_f64(), Some(0.0));
 
     proxy_handle.abort();
     up_handle.abort();

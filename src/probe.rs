@@ -2142,6 +2142,7 @@ mod tests {
             unsupported_models: std::collections::BTreeSet::new(),
             account_tier: None,
             five_hour_window_until: BTreeMap::new(),
+            weekly_usage: BTreeMap::new(),
         };
         let store = Arc::new(RwLock::new(AccountStore::new(state_path, vec![rec])));
         let cfg = RuntimeConfig {
