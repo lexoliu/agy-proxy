@@ -21,9 +21,9 @@ use crate::detector::{
     SseEventScanner, StreamVerdict, classify_quota_scope, evaluate_chunk_json,
     extract_antigravity_cli_user_agent, extract_available_models, extract_candidate_text,
     extract_quota_buckets_from_summary, extract_usage_delta, finalize_eof_verdict, inspect_request,
-    is_account_disabled_http_error, is_account_verification_http_error,
-    is_authoritative_catalog_request, is_disabled_model_entry, is_model_not_found_http_error,
-    is_quota_http_error, normalize_model_id, parse_quota_cooldown,
+    is_account_disabled_http_error, is_account_location_ineligible_http_error,
+    is_account_verification_http_error, is_authoritative_catalog_request, is_disabled_model_entry,
+    is_model_not_found_http_error, is_quota_http_error, normalize_model_id, parse_quota_cooldown,
 };
 use crate::error::{ProxyError, format_reqwest_error};
 use crate::oauth::refresh_access_token;
@@ -33,9 +33,9 @@ use crate::probe::{
     warmup_account_five_hour_window,
 };
 use crate::replay::{
-    extract_current_tier_from_load_code_assist, extract_project_from_load_code_assist,
-    extract_verification_required_from_load_code_assist, filter_request_headers,
-    filter_response_headers, prepare_body_for_account,
+    extract_current_tier_from_load_code_assist, extract_location_ineligible_from_load_code_assist,
+    extract_project_from_load_code_assist, extract_verification_required_from_load_code_assist,
+    filter_request_headers, filter_response_headers, prepare_body_for_account,
 };
 use crate::store::{
     AccountRecord, AccountSnapshot, AccountStore, AutoRefreshConfig, DisableKind,
@@ -46,6 +46,9 @@ use crate::store::{
 const MAX_INCOMING_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// In-memory retry backoff (10 minutes) after a transient warmup error so requests do not spin-retry.
 const AUTO_REFRESH_ERROR_BACKOFF_SECS: u64 = 600;
+/// Temporary global cooldown (5 minutes, matching auth cooldowns) for an account rejected
+/// for location ineligibility once a peer account serves the request.
+const LOCATION_INELIGIBLE_COOLDOWN: Duration = Duration::from_secs(300);
 
 /// Requested shutdown action for `agy-proxy serve`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -784,6 +787,11 @@ struct PendingContextLoss {
     detail: String,
 }
 
+struct PendingLocationCooldown {
+    email: String,
+    reason: String,
+}
+
 struct PassthroughCtx {
     state: AppState,
     req_guard: Arc<ActiveRequestGuard>,
@@ -794,6 +802,8 @@ struct PassthroughCtx {
     inspection: RequestInspection,
     excluded: HashSet<String>,
     pending_context_loss: Vec<PendingContextLoss>,
+    pending_location_cooldown: Vec<PendingLocationCooldown>,
+    last_location_response: Option<(StatusCode, HeaderMap, Bytes)>,
     refreshed_on_401: HashSet<String>,
     same_account_429_counts: HashMap<String, u32>,
     outage_started: Option<tokio::time::Instant>,
@@ -951,6 +961,8 @@ async fn handle_passthrough(
         inspection,
         excluded: HashSet::new(),
         pending_context_loss: Vec::new(),
+        pending_location_cooldown: Vec::new(),
+        last_location_response: None,
         refreshed_on_401: HashSet::new(),
         same_account_429_counts: HashMap::new(),
         outage_started: None,
@@ -1203,6 +1215,21 @@ async fn execute_passthrough_loop(
                         }
                     }
                 }
+                if let Some((loc_status, loc_headers, loc_bytes)) =
+                    ctx.last_location_response.take()
+                {
+                    tracing::warn!(
+                        path = %ctx.path_and_query,
+                        attempted = ctx.pending_location_cooldown.len(),
+                        "all tried eligible accounts rejected for location unavailability; returning upstream response without locking pool"
+                    );
+                    ctx.pending_location_cooldown.clear();
+                    return Ok(PassthroughOutcome::Respond(build_buffered_response(
+                        loc_status,
+                        &loc_headers,
+                        loc_bytes,
+                    )));
+                }
                 return Ok(PassthroughOutcome::Respond(build_exhausted_response(
                     fail.all_quota_only && !had_uncorroborated_watermark,
                     fail.all_unsupported,
@@ -1436,6 +1463,12 @@ async fn execute_passthrough_loop(
                 Ok(SseOutcome::Relay(response)) => {
                     ctx.clear_outage();
                     commit_pending_context_loss(&ctx.state, &mut ctx.pending_context_loss).await;
+                    commit_pending_location_cooldown(
+                        &ctx.state,
+                        &mut ctx.pending_location_cooldown,
+                    )
+                    .await;
+                    ctx.last_location_response = None;
                     if ctx.inspection.is_generation {
                         trigger_auto_refresh_after_real_request(
                             &ctx.state,
@@ -1449,6 +1482,12 @@ async fn execute_passthrough_loop(
                 Ok(SseOutcome::WatermarkConsensusRelay(response)) => {
                     ctx.clear_outage();
                     ctx.pending_context_loss.clear();
+                    commit_pending_location_cooldown(
+                        &ctx.state,
+                        &mut ctx.pending_location_cooldown,
+                    )
+                    .await;
+                    ctx.last_location_response = None;
                     if ctx.inspection.is_generation {
                         trigger_auto_refresh_after_real_request(
                             &ctx.state,
@@ -1569,6 +1608,24 @@ async fn execute_passthrough_loop(
             ctx.inspection.is_generation || ctx.path_and_query.contains("/models/");
         if status.is_success() {
             if ctx.inspection.is_load_code_assist {
+                if let Some(loc_reason) =
+                    extract_location_ineligible_from_load_code_assist(&resp_bytes)
+                {
+                    tracing::warn!(
+                        account = %snap.email,
+                        path = %ctx.path_and_query,
+                        reason = %loc_reason,
+                        "loadCodeAssist reported location unavailable; deferring temporary cooldown and failing over"
+                    );
+                    ctx.pending_location_cooldown.push(PendingLocationCooldown {
+                        email: snap.email.clone(),
+                        reason: format!("loadCodeAssist location unavailable: {loc_reason}"),
+                    });
+                    ctx.last_location_response = Some((status, resp_headers, resp_bytes));
+                    ctx.excluded.insert(snap.email);
+                    sleep_jitter(ctx.state.config.failover_jitter).await;
+                    continue;
+                }
                 let verif = extract_verification_required_from_load_code_assist(&resp_bytes);
                 let project = extract_project_from_load_code_assist(&resp_bytes);
                 let tier = extract_current_tier_from_load_code_assist(&resp_bytes);
@@ -1637,6 +1694,7 @@ async fn execute_passthrough_loop(
                     let mut store = ctx.state.store.write().await;
                     store.update_quota_buckets(&snap.email, buckets, check_now);
                     store.clear_verification_required(&snap.email);
+                    store.clear_location_cooldown(&snap.email);
                     let snapshot = snapshot_if_owning(&ctx.state, &store);
                     let should_hop = if let Some(ref m) = routing_model
                         && !store.is_account_eligible(&snap.email, Some(m), check_now)
@@ -1650,6 +1708,9 @@ async fn execute_passthrough_loop(
                     (should_hop, snapshot)
                 };
                 commit_snapshot_if_owning(&ctx.state, snapshot).await;
+                commit_pending_location_cooldown(&ctx.state, &mut ctx.pending_location_cooldown)
+                    .await;
+                ctx.last_location_response = None;
                 if should_hop {
                     tracing::info!(
                         account = %snap.email,
@@ -1800,6 +1861,23 @@ async fn execute_passthrough_loop(
             ctx.excluded.insert(snap.email);
             sleep_jitter(ctx.state.config.failover_jitter).await;
             continue;
+        } else if let Some(loc_reason) =
+            is_account_location_ineligible_http_error(status, &resp_bytes)
+        {
+            tracing::warn!(
+                account = %snap.email,
+                path = %ctx.path_and_query,
+                reason = %loc_reason,
+                "upstream HTTP 403 location unavailable; deferring temporary cooldown and failing over"
+            );
+            ctx.pending_location_cooldown.push(PendingLocationCooldown {
+                email: snap.email.clone(),
+                reason: format!("HTTP 403 location unavailable: {loc_reason}"),
+            });
+            ctx.last_location_response = Some((status, resp_headers, resp_bytes));
+            ctx.excluded.insert(snap.email);
+            sleep_jitter(ctx.state.config.failover_jitter).await;
+            continue;
         } else if let Some(ref m) = ctx.inspection.model
             && is_model_not_found_http_error(status, &resp_bytes, is_gen_or_model_path)
         {
@@ -1840,6 +1918,11 @@ async fn execute_passthrough_loop(
             )
             .await;
             continue;
+        }
+
+        if status.is_success() {
+            commit_pending_location_cooldown(&ctx.state, &mut ctx.pending_location_cooldown).await;
+            ctx.last_location_response = None;
         }
 
         return Ok(PassthroughOutcome::Respond(build_buffered_response(
@@ -2114,6 +2197,35 @@ async fn commit_pending_context_loss(state: &AppState, pending: &mut Vec<Pending
         )
         .await;
     }
+}
+
+async fn commit_pending_location_cooldown(
+    state: &AppState,
+    pending: &mut Vec<PendingLocationCooldown>,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let now = now_unix();
+    let snapshot = {
+        let mut store = state.store.write().await;
+        for item in pending.drain(..) {
+            tracing::warn!(
+                account = %item.email,
+                cooldown_secs = LOCATION_INELIGIBLE_COOLDOWN.as_secs(),
+                reason = %item.reason,
+                "peer account succeeded; applying temporary location-unavailable cooldown"
+            );
+            store.mark_location_cooldown(
+                &item.email,
+                LOCATION_INELIGIBLE_COOLDOWN,
+                item.reason,
+                now,
+            );
+        }
+        snapshot_if_owning(state, &store)
+    };
+    commit_snapshot_if_owning(state, snapshot).await;
 }
 
 enum SseOutcome {

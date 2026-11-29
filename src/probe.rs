@@ -21,14 +21,15 @@ use crate::detector::{
     extract_first_https_url, extract_quota_buckets_from_summary, extract_usage_delta,
     finalize_eof_verdict, inspect_request, is_account_disabled_http_error,
     is_account_verification_http_error, is_authoritative_catalog_request,
-    is_model_not_found_http_error, is_quota_http_error, parse_quota_cooldown,
+    is_location_ineligible_text, is_model_not_found_http_error, is_quota_http_error,
+    parse_quota_cooldown,
 };
 use crate::error::{ProxyError, format_reqwest_error};
 use crate::oauth::refresh_access_token;
 use crate::replay::{
-    extract_current_tier_from_load_code_assist, extract_project_from_load_code_assist,
-    extract_verification_required_from_load_code_assist, filter_request_headers,
-    filter_response_headers, prepare_body_for_account,
+    extract_current_tier_from_load_code_assist, extract_location_ineligible_from_load_code_assist,
+    extract_project_from_load_code_assist, extract_verification_required_from_load_code_assist,
+    filter_request_headers, filter_response_headers, prepare_body_for_account,
 };
 use crate::store::{AccountSnapshot, AccountStore, DisableKind, FiveHourWindowState, now_unix};
 
@@ -345,6 +346,12 @@ async fn refresh_single_account_quota(
         ));
     }
 
+    if let Some(loc_reason) = extract_location_ineligible_from_load_code_assist(&lca_body) {
+        return Err(format!(
+            "{email}: loadCodeAssist location unavailable: {loc_reason}"
+        ));
+    }
+
     let verif = extract_verification_required_from_load_code_assist(&lca_body);
     let project = extract_project_from_load_code_assist(&lca_body);
     let tier = extract_current_tier_from_load_code_assist(&lca_body);
@@ -422,6 +429,7 @@ async fn refresh_single_account_quota(
     let mut s = store.write().await;
     s.update_quota_buckets(email, buckets, now);
     s.clear_verification_required(email);
+    s.clear_location_cooldown(email);
     Ok(())
 }
 
@@ -483,10 +491,13 @@ fn extract_verification_from_agy_output(stderr: &str, stdout: &str) -> Option<St
         || lower.contains("verify your account")
         || lower.contains("not eligible for antigravity")
     {
-        return Some(match extract_first_https_url(combined) {
-            Some(url) => format!("verify in browser: {url}"),
-            None => "eligibility verification required in browser".to_owned(),
-        });
+        if let Some(url) = extract_first_https_url(combined) {
+            return Some(format!("verify in browser: {url}"));
+        }
+        if is_location_ineligible_text("", combined) {
+            return None;
+        }
+        return Some("eligibility verification required in browser".to_owned());
     }
     None
 }

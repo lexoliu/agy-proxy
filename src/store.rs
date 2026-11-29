@@ -149,11 +149,20 @@ pub struct AutoRefreshCandidate {
     pub needs_quota_precheck: bool,
 }
 
+/// Structured cause for a cooldown when recovery depends on the failure class.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CooldownCause {
+    LocationUnavailable,
+}
+
 /// Active cooldown recorded on a model, quota group, or whole account.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CooldownInfo {
     pub until_unix: u64,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<CooldownCause>,
 }
 
 /// Classification of an account-wide disablement.
@@ -1781,6 +1790,7 @@ impl AccountStore {
                     CooldownInfo {
                         until_unix: reset_at,
                         reason: format!("{exhausted_bucket_id} remaining=0%"),
+                        cause: None,
                     },
                 );
             } else if saw_group && !has_exhausted {
@@ -1857,6 +1867,7 @@ impl AccountStore {
                 CooldownInfo {
                     until_unix: until,
                     reason,
+                    cause: None,
                 },
             );
         }
@@ -1877,6 +1888,7 @@ impl AccountStore {
                 CooldownInfo {
                     until_unix: until,
                     reason,
+                    cause: None,
                 },
             );
         }
@@ -1894,8 +1906,42 @@ impl AccountStore {
             acc.global_cooldown = Some(CooldownInfo {
                 until_unix: until,
                 reason,
+                cause: None,
             });
         }
+    }
+
+    /// Temporarily cools an account after an upstream location-ineligibility rejection.
+    pub fn mark_location_cooldown(
+        &mut self,
+        email: &str,
+        duration: Duration,
+        reason: String,
+        now: u64,
+    ) {
+        if let Some(acc) = self.find_mut(email) {
+            let until = now.saturating_add(duration.as_secs().max(1));
+            acc.global_cooldown = Some(CooldownInfo {
+                until_unix: until,
+                reason,
+                cause: Some(CooldownCause::LocationUnavailable),
+            });
+        }
+    }
+
+    /// Clears a location-ineligibility global cooldown once the account serves a quota
+    /// summary successfully again.
+    pub fn clear_location_cooldown(&mut self, email: &str) -> bool {
+        if let Some(acc) = self.find_mut(email)
+            && acc
+                .global_cooldown
+                .as_ref()
+                .is_some_and(|c| c.cause == Some(CooldownCause::LocationUnavailable))
+        {
+            acc.global_cooldown = None;
+            return true;
+        }
+        false
     }
 
     /// Permanently bans (`DisableKind::Banned`) or temporarily disables an account.
@@ -3938,5 +3984,41 @@ mod tests {
         );
         let gemini = &store.accounts()[0].weekly_usage["gemini-weekly"];
         assert_eq!(gemini.by_model["gemini-4-argon-high"].requests, 1);
+    }
+
+    #[test]
+    fn location_cooldown_clears_only_typed_location_cause() {
+        let mut store = AccountStore::new(
+            PathBuf::from("/tmp/unused.json"),
+            vec![dummy_account("free@example.com")],
+        );
+        let now = 1_700_000_000u64;
+
+        store.mark_location_cooldown(
+            "free@example.com",
+            Duration::from_secs(300),
+            "HTTP 403 location unavailable".to_owned(),
+            now,
+        );
+        assert!(!store.is_account_eligible("free@example.com", None, now + 10));
+        assert_eq!(
+            store.accounts()[0]
+                .global_cooldown
+                .as_ref()
+                .and_then(|c| c.cause),
+            Some(CooldownCause::LocationUnavailable)
+        );
+        assert!(store.clear_location_cooldown("free@example.com"));
+        assert!(store.is_account_eligible("free@example.com", None, now + 10));
+
+        // Non-location global cooldowns must not be cleared by `clear_location_cooldown`.
+        store.mark_global_cooldown(
+            "free@example.com",
+            Duration::from_secs(300),
+            "HTTP 401 Unauthorized".to_owned(),
+            now,
+        );
+        assert!(!store.clear_location_cooldown("free@example.com"));
+        assert!(!store.is_account_eligible("free@example.com", None, now + 10));
     }
 }
