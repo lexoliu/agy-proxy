@@ -8,7 +8,11 @@ use serde::{Deserialize, Serialize};
 use tokio::fs;
 
 use crate::config::DEFAULT_PROJECT_ID;
+use crate::detector::normalize_model_id;
 use crate::error::ProxyError;
+use crate::pricing::{
+    FULL_CYCLE_BASELINE_MIN, ModelPricing, WeeklyBucketReport, evaluate_weekly_bucket,
+};
 
 /// Upstream 5-hour rolling quota window duration in seconds (5 * 3600).
 pub const FIVE_HOUR_WINDOW_SECS: u64 = 5 * 3_600;
@@ -22,6 +26,10 @@ const FIVE_HOUR_IDLE_TOLERANCE_SECS: u64 = 60;
 const FIVE_HOUR_POST_START_GRACE_SECS: u64 = 120;
 /// Max age in seconds before a cached idle 5h quota bucket triggers a `/usage` precheck prior to warmup.
 const FIVE_HOUR_PRECHECK_STALE_SECS: u64 = 60;
+/// Jitter tolerance in seconds when comparing weekly `reset_at_unix` timestamps within the same cycle.
+const WEEKLY_RESET_JITTER_SECS: u64 = 3_600;
+/// Minimum upward jump in weekly `remaining_fraction` treated as a weekly quota replenishment.
+const WEEKLY_REPLENISH_JUMP: f64 = 0.05;
 
 /// Runtime operator settings for automatic 5-hour quota window refresh triggered on real traffic.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -197,6 +205,84 @@ pub struct UsageDelta {
     pub thoughts_tokens: u64,
 }
 
+/// Token and request counters for one model or aggregated bucket.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TokenCounters {
+    #[serde(default)]
+    pub requests: u64,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub cached_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub thoughts_tokens: u64,
+}
+
+impl TokenCounters {
+    /// Total tokens across all categories (`input + cached + output + thoughts`).
+    pub fn total_tokens(&self) -> u64 {
+        self.input_tokens
+            .saturating_add(self.cached_tokens)
+            .saturating_add(self.output_tokens)
+            .saturating_add(self.thoughts_tokens)
+    }
+
+    /// Non-cached tokens (`input + output + thoughts`).
+    pub fn non_cached_tokens(&self) -> u64 {
+        self.input_tokens
+            .saturating_add(self.output_tokens)
+            .saturating_add(self.thoughts_tokens)
+    }
+
+    pub fn add_delta(&mut self, delta: &UsageDelta) {
+        self.requests = self.requests.saturating_add(1);
+        let non_cached = delta.prompt_tokens.saturating_sub(delta.cached_tokens);
+        self.input_tokens = self.input_tokens.saturating_add(non_cached);
+        self.cached_tokens = self.cached_tokens.saturating_add(delta.cached_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(delta.output_tokens);
+        self.thoughts_tokens = self.thoughts_tokens.saturating_add(delta.thoughts_tokens);
+    }
+
+    pub fn add_counters(&mut self, other: &Self) {
+        self.requests = self.requests.saturating_add(other.requests);
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.cached_tokens = self.cached_tokens.saturating_add(other.cached_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.thoughts_tokens = self.thoughts_tokens.saturating_add(other.thoughts_tokens);
+    }
+
+    pub fn sub_saturating(&self, earlier: &Self) -> Self {
+        Self {
+            requests: self.requests.saturating_sub(earlier.requests),
+            input_tokens: self.input_tokens.saturating_sub(earlier.input_tokens),
+            cached_tokens: self.cached_tokens.saturating_sub(earlier.cached_tokens),
+            output_tokens: self.output_tokens.saturating_sub(earlier.output_tokens),
+            thoughts_tokens: self.thoughts_tokens.saturating_sub(earlier.thoughts_tokens),
+        }
+    }
+}
+
+/// Per-weekly-bucket token usage anchored to upstream `retrieveUserQuotaSummary` snapshots.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct WeeklyCycleUsage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_fraction: Option<f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub baseline_by_model: BTreeMap<String, TokenCounters>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synced_fraction: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synced_at_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub synced_by_model: BTreeMap<String, TokenCounters>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_model: BTreeMap<String, TokenCounters>,
+}
+
 /// Upstream quota bucket snapshot captured passively from `retrieveUserQuotaSummary`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct QuotaBucket {
@@ -255,6 +341,9 @@ pub struct AccountRecord {
     /// Confirmed or locally observed end timestamps for active 5h quota windows, keyed by quota group.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub five_hour_window_until: BTreeMap<String, u64>,
+    /// Per-weekly-bucket usage and quota-sync baselines, keyed by weekly `bucket_id` (e.g. `"gemini-weekly"`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub weekly_usage: BTreeMap<String, WeeklyCycleUsage>,
 }
 
 fn is_false(v: &bool) -> bool {
@@ -321,6 +410,27 @@ pub fn effective_quota_group_for_buckets(model: &str, buckets: &[QuotaBucket]) -
     }
 }
 
+/// Returns true when `bucket_id` represents a weekly quota pool (`*-weekly`).
+pub fn is_weekly_bucket(bucket_id: &str) -> bool {
+    bucket_id.ends_with("-weekly")
+}
+
+/// Resolves the weekly `bucket_id` serving `model` given the account's observed `buckets`.
+pub fn weekly_bucket_id_for_model(model: &str, buckets: &[QuotaBucket]) -> String {
+    let group = effective_quota_group_for_buckets(model, buckets);
+    if let Some(existing) = buckets
+        .iter()
+        .find(|b| is_weekly_bucket(&b.bucket_id) && bucket_quota_group(&b.bucket_id) == group)
+    {
+        return existing.bucket_id.clone();
+    }
+    match group {
+        "argon" => "gemini-argon-wtu-weekly".to_owned(),
+        "3p" => "3p-weekly".to_owned(),
+        _ => "gemini-weekly".to_owned(),
+    }
+}
+
 /// Formats a duration in seconds compactly (`6d22h`, `4h25m`, `12m30s`, `42s`).
 pub fn format_duration_compact(secs: u64) -> String {
     if secs >= 86_400 {
@@ -353,7 +463,7 @@ pub fn format_duration_compact(secs: u64) -> String {
     format!("{secs}s")
 }
 
-fn format_compact_tokens(n: u64) -> String {
+pub fn format_compact_tokens(n: u64) -> String {
     if n >= 1_000_000 {
         format!("{:.2}M", n as f64 / 1_000_000.0)
     } else if n >= 1_000 {
@@ -710,6 +820,45 @@ impl AccountRecord {
     pub fn cached_reset_for_model(&self, model: Option<&str>, now: u64) -> Option<u64> {
         self.cached_group_reset_at(model.map(model_quota_group).unwrap_or("gemini"), now)
     }
+
+    /// Evaluates API-USD and token capacity reports for every weekly quota bucket on this account.
+    pub fn weekly_bucket_reports(
+        &self,
+        pricing_overrides: &BTreeMap<String, ModelPricing>,
+    ) -> Vec<WeeklyBucketReport> {
+        let mut reports = Vec::new();
+        let mut seen = HashSet::new();
+
+        for bucket in self
+            .quota_buckets
+            .iter()
+            .filter(|b| is_weekly_bucket(&b.bucket_id))
+        {
+            seen.insert(bucket.bucket_id.as_str());
+            let tracker = self.weekly_usage.get(&bucket.bucket_id);
+            reports.push(evaluate_weekly_bucket(bucket, tracker, pricing_overrides));
+        }
+
+        for (bucket_id, tracker) in &self.weekly_usage {
+            if seen.contains(bucket_id.as_str()) || tracker.by_model.is_empty() {
+                continue;
+            }
+            let synthetic = QuotaBucket {
+                bucket_id: bucket_id.clone(),
+                group_name: bucket_quota_group(bucket_id).to_owned(),
+                remaining_fraction: tracker.synced_fraction.unwrap_or(1.0),
+                reset_at_unix: tracker.reset_at_unix,
+                updated_at_unix: tracker.synced_at_unix.unwrap_or(0),
+            };
+            reports.push(evaluate_weekly_bucket(
+                &synthetic,
+                Some(tracker),
+                pricing_overrides,
+            ));
+        }
+
+        reports
+    }
 }
 
 /// Finds the earliest future reset timestamp among `buckets` matching `group`,
@@ -860,6 +1009,8 @@ pub struct StateFile {
     pub client_user_agent: Option<String>,
     #[serde(default, skip_serializing_if = "AutoRefreshConfig::is_default")]
     pub auto_refresh: AutoRefreshConfig,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pricing_overrides: BTreeMap<String, ModelPricing>,
     #[serde(default)]
     pub accounts: Vec<AccountRecord>,
 }
@@ -922,6 +1073,7 @@ pub struct AccountStore {
     active_model: Option<String>,
     client_user_agent: Option<String>,
     auto_refresh: AutoRefreshConfig,
+    pricing_overrides: BTreeMap<String, ModelPricing>,
     accounts: Vec<AccountRecord>,
     /// Per-account async mutexes serializing OAuth token refreshes (in-memory only,
     /// keyed by lowercased email) shared by proxy and probe refresh paths.
@@ -1026,6 +1178,7 @@ impl AccountStore {
                     active_model: state.active_model,
                     client_user_agent: state.client_user_agent,
                     auto_refresh: state.auto_refresh,
+                    pricing_overrides: state.pricing_overrides,
                     accounts: state.accounts,
                     refresh_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
                     save_generation: AtomicU64::new(0),
@@ -1037,6 +1190,7 @@ impl AccountStore {
                 active_model: None,
                 client_user_agent: None,
                 auto_refresh: AutoRefreshConfig::default(),
+                pricing_overrides: BTreeMap::new(),
                 accounts: Vec::new(),
                 refresh_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
                 save_generation: AtomicU64::new(0),
@@ -1053,6 +1207,7 @@ impl AccountStore {
             active_model: None,
             client_user_agent: None,
             auto_refresh: AutoRefreshConfig::default(),
+            pricing_overrides: BTreeMap::new(),
             accounts,
             refresh_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
             save_generation: AtomicU64::new(0),
@@ -1093,6 +1248,10 @@ impl AccountStore {
 
     pub fn auto_refresh(&self) -> &AutoRefreshConfig {
         &self.auto_refresh
+    }
+
+    pub fn pricing_overrides(&self) -> &BTreeMap<String, ModelPricing> {
+        &self.pricing_overrides
     }
 
     /// Updates persisted runtime settings for 5-hour quota auto-refresh.
@@ -1229,6 +1388,7 @@ impl AccountStore {
                 active_model: self.active_model.clone(),
                 client_user_agent: self.client_user_agent.clone(),
                 auto_refresh: self.auto_refresh.clone(),
+                pricing_overrides: self.pricing_overrides.clone(),
                 accounts: self.accounts.clone(),
             },
             save_gate: Arc::clone(&self.save_gate),
@@ -1428,6 +1588,7 @@ impl AccountStore {
                 record.unsupported_models = slot.unsupported_models.clone();
             }
             record.five_hour_window_until = slot.five_hour_window_until.clone();
+            record.weekly_usage = slot.weekly_usage.clone();
             *slot = record;
             return idx;
         }
@@ -1542,6 +1703,44 @@ impl AccountStore {
             if let Some(m) = model {
                 acc.usage.last_model = Some(m.to_owned());
             }
+
+            let model_key = model
+                .map(normalize_model_id)
+                .filter(|m| !m.is_empty())
+                .unwrap_or("unknown")
+                .to_owned();
+            let bucket_id = match model {
+                Some(m) => weekly_bucket_id_for_model(m, &acc.quota_buckets),
+                None => "gemini-weekly".to_owned(),
+            };
+            let cached_fresh = acc
+                .quota_buckets
+                .iter()
+                .find(|b| b.bucket_id == bucket_id)
+                .filter(|b| {
+                    b.remaining_fraction >= FULL_CYCLE_BASELINE_MIN
+                        && b.reset_at_unix.is_none_or(|ts| ts > now)
+                })
+                .map(|b| b.reset_at_unix);
+
+            let cycle = acc.weekly_usage.entry(bucket_id).or_default();
+            if cycle.reset_at_unix.is_some_and(|r| r <= now) {
+                *cycle = WeeklyCycleUsage {
+                    baseline_fraction: Some(1.0),
+                    ..WeeklyCycleUsage::default()
+                };
+            } else if cycle.baseline_fraction.is_none()
+                && cycle.by_model.is_empty()
+                && let Some(reset_at) = cached_fresh
+            {
+                cycle.baseline_fraction = Some(1.0);
+                cycle.reset_at_unix = reset_at;
+            }
+            cycle
+                .by_model
+                .entry(model_key)
+                .or_default()
+                .add_delta(delta);
         }
     }
 
@@ -1639,6 +1838,7 @@ impl AccountStore {
         {
             acc.group_cooldowns.remove("argon");
         }
+        sync_weekly_usage_with_buckets(&mut acc.weekly_usage, &buckets, now);
         acc.quota_buckets = buckets;
     }
 
@@ -1825,7 +2025,7 @@ impl AccountStore {
             .find(|a| a.email.eq_ignore_ascii_case(email))
     }
 
-    fn resolve_index(&self, target: &str) -> Result<usize, ProxyError> {
+    pub fn resolve_index(&self, target: &str) -> Result<usize, ProxyError> {
         if let Ok(idx) = target.parse::<usize>()
             && idx < self.accounts.len()
         {
@@ -1840,6 +2040,75 @@ impl AccountStore {
                         .is_some_and(|l| l.eq_ignore_ascii_case(target))
             })
             .ok_or_else(|| ProxyError::AccountNotFound(target.to_owned()))
+    }
+}
+
+/// Synchronizes per-bucket weekly cycle trackers against a fresh `retrieveUserQuotaSummary`
+/// snapshot, handling cycle rollovers, mid-week baselines, and Argon-to-Gemini pool merging.
+fn sync_weekly_usage_with_buckets(
+    weekly_usage: &mut BTreeMap<String, WeeklyCycleUsage>,
+    buckets: &[QuotaBucket],
+    now: u64,
+) {
+    // On tiers without a dedicated Argon weekly bucket (Ultra/Free), any Argon traffic
+    // recorded before the first `/usage` probe actually drew from `gemini-weekly`.
+    if !buckets.is_empty()
+        && !has_dedicated_argon_bucket(buckets)
+        && buckets.iter().any(|b| b.bucket_id == "gemini-weekly")
+        && let Some(orphaned) = weekly_usage.remove("gemini-argon-wtu-weekly")
+        && orphaned.synced_fraction.is_none()
+        && !orphaned.by_model.is_empty()
+    {
+        let gemini = weekly_usage.entry("gemini-weekly".to_owned()).or_default();
+        for (model, counters) in orphaned.by_model {
+            gemini
+                .by_model
+                .entry(model)
+                .or_default()
+                .add_counters(&counters);
+        }
+    }
+
+    for b in buckets.iter().filter(|b| is_weekly_bucket(&b.bucket_id)) {
+        let new_frac = b.remaining_fraction.clamp(0.0, 1.0);
+        let entry = weekly_usage.entry(b.bucket_id.clone()).or_default();
+
+        let replenished = entry
+            .synced_fraction
+            .is_some_and(|prev| new_frac > prev + WEEKLY_REPLENISH_JUMP);
+        let was_ticking = entry
+            .synced_fraction
+            .is_some_and(|prev| prev < FULL_CYCLE_BASELINE_MIN);
+        let reset_jumped = match (entry.reset_at_unix, b.reset_at_unix) {
+            (Some(old_r), Some(new_r)) => {
+                was_ticking && new_r > old_r.saturating_add(WEEKLY_RESET_JITTER_SECS)
+            }
+            _ => false,
+        };
+        let old_expired = entry.reset_at_unix.is_some_and(|old_r| old_r <= now)
+            && b.reset_at_unix.is_some_and(|new_r| new_r > now);
+
+        if replenished || reset_jumped || old_expired {
+            *entry = WeeklyCycleUsage::default();
+        }
+
+        if entry.baseline_fraction.is_none() {
+            if new_frac >= FULL_CYCLE_BASELINE_MIN {
+                entry.baseline_fraction = Some(1.0);
+                entry.baseline_by_model.clear();
+            } else {
+                entry.baseline_fraction = Some(new_frac);
+                entry.baseline_by_model = entry.by_model.clone();
+            }
+        } else if entry.by_model.is_empty() && new_frac >= FULL_CYCLE_BASELINE_MIN {
+            entry.baseline_fraction = Some(1.0);
+            entry.baseline_by_model.clear();
+        }
+
+        entry.reset_at_unix = b.reset_at_unix.or(entry.reset_at_unix);
+        entry.synced_fraction = Some(new_frac);
+        entry.synced_at_unix = Some(now);
+        entry.synced_by_model = entry.by_model.clone();
     }
 }
 
@@ -1877,6 +2146,7 @@ mod tests {
             unsupported_models: BTreeSet::new(),
             account_tier: None,
             five_hour_window_until: BTreeMap::new(),
+            weekly_usage: BTreeMap::new(),
         }
     }
 
@@ -3507,5 +3777,166 @@ mod tests {
         assert_eq!(reloaded2.client_user_agent(), Some(ua2));
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
+    fn weekly_usage_tracks_full_cycle_extrapolation_exhaustion_and_rollover() {
+        let mut store = AccountStore::new(
+            PathBuf::from("/tmp/unused.json"),
+            vec![dummy_account("a@example.com")],
+        );
+        let t0 = 1_700_000_000u64;
+        let reset1 = t0 + 604_800;
+
+        // Fresh idle 100% weekly quota observed.
+        store.update_quota_buckets(
+            "a@example.com",
+            vec![QuotaBucket {
+                bucket_id: "gemini-weekly".to_owned(),
+                group_name: "Gemini".to_owned(),
+                remaining_fraction: 1.0,
+                reset_at_unix: Some(reset1),
+                updated_at_unix: t0,
+            }],
+            t0,
+        );
+
+        // First real traffic arrives 2 days later (rolling weekly window starts ticking then,
+        // shifting reset_at forward by 2 days — must NOT wipe out the new requests).
+        let t1 = t0 + 2 * 86_400;
+        let reset1_ticking = t1 + 604_800;
+        store.record_usage(
+            "a@example.com",
+            Some("gemini-4-carbon-high"),
+            &UsageDelta {
+                prompt_tokens: 11_000_000,
+                cached_tokens: 10_000_000,
+                output_tokens: 200_000,
+                thoughts_tokens: 300_000,
+            },
+            t1,
+        );
+        // Carbon standard rate: 1M in ($4) + 10M cache ($2) + 0.5M out+think ($10) = $16.00.
+        store.update_quota_buckets(
+            "a@example.com",
+            vec![QuotaBucket {
+                bucket_id: "gemini-weekly".to_owned(),
+                group_name: "Gemini".to_owned(),
+                remaining_fraction: 0.75,
+                reset_at_unix: Some(reset1_ticking),
+                updated_at_unix: t1 + 60,
+            }],
+            t1 + 60,
+        );
+
+        let reports = store.accounts()[0].weekly_bucket_reports(store.pricing_overrides());
+        assert_eq!(reports.len(), 1);
+        let r = &reports[0];
+        assert_eq!(r.kind, crate::pricing::WeeklyEstimateKind::Extrapolated);
+        assert!(r.full_cycle_observed);
+        // $16.00 over 25% => $64.00/wk, $48.00 remaining.
+        assert!((r.weekly_usd.unwrap() - 64.0).abs() < 1e-6);
+        assert!((r.remaining_usd.unwrap() - 48.0).abs() < 1e-6);
+
+        // Consume the rest of the weekly quota with Neon until 0% remaining.
+        store.record_usage(
+            "a@example.com",
+            Some("gemini-4-neon-high"),
+            &UsageDelta {
+                prompt_tokens: 22_000_000,
+                cached_tokens: 20_000_000,
+                output_tokens: 1_000_000,
+                thoughts_tokens: 1_000_000,
+            },
+            t1 + 1_000,
+        );
+        // Neon: 2M in ($6) + 20M cache ($3) + 2M out+think ($30) = $39.00. Total = $55.00 actual.
+        store.update_quota_buckets(
+            "a@example.com",
+            vec![QuotaBucket {
+                bucket_id: "gemini-weekly".to_owned(),
+                group_name: "Gemini".to_owned(),
+                remaining_fraction: 0.0,
+                reset_at_unix: Some(reset1_ticking),
+                updated_at_unix: t1 + 1_100,
+            }],
+            t1 + 1_100,
+        );
+
+        let reports_full = store.accounts()[0].weekly_bucket_reports(store.pricing_overrides());
+        let rf = &reports_full[0];
+        assert_eq!(rf.kind, crate::pricing::WeeklyEstimateKind::ActualExhausted);
+        assert!((rf.weekly_usd.unwrap() - 55.0).abs() < 1e-6);
+        assert_eq!(rf.remaining_usd, Some(0.0));
+        assert_eq!(rf.models.len(), 2);
+        // Sorted by USD descending: Neon ($39) before Carbon ($16).
+        assert_eq!(rf.models[0].model, "gemini-4-neon-high");
+        assert_eq!(rf.models[1].model, "gemini-4-carbon-high");
+
+        // Weekly reset rolls over cleanly to a new empty cycle.
+        let t2 = reset1_ticking + 10;
+        let reset2 = t2 + 604_800;
+        store.update_quota_buckets(
+            "a@example.com",
+            vec![QuotaBucket {
+                bucket_id: "gemini-weekly".to_owned(),
+                group_name: "Gemini".to_owned(),
+                remaining_fraction: 1.0,
+                reset_at_unix: Some(reset2),
+                updated_at_unix: t2,
+            }],
+            t2,
+        );
+        let reports_reset = store.accounts()[0].weekly_bucket_reports(store.pricing_overrides());
+        assert_eq!(
+            reports_reset[0].kind,
+            crate::pricing::WeeklyEstimateKind::Empty
+        );
+        assert_eq!(reports_reset[0].used_tokens.total_tokens(), 0);
+    }
+
+    #[test]
+    fn weekly_usage_merges_pre_probe_argon_into_gemini_on_ultra_tiers() {
+        let mut store = AccountStore::new(
+            PathBuf::from("/tmp/unused.json"),
+            vec![dummy_account("ultra@example.com")],
+        );
+        let now = 1_700_000_000u64;
+        // Request recorded before `/usage` reveals Ultra has no dedicated argon bucket.
+        store.record_usage(
+            "ultra@example.com",
+            Some("gemini-4-argon-high"),
+            &UsageDelta {
+                prompt_tokens: 1_000_000,
+                cached_tokens: 0,
+                output_tokens: 100_000,
+                thoughts_tokens: 0,
+            },
+            now,
+        );
+        assert!(
+            store.accounts()[0]
+                .weekly_usage
+                .contains_key("gemini-argon-wtu-weekly")
+        );
+
+        store.update_quota_buckets(
+            "ultra@example.com",
+            vec![QuotaBucket {
+                bucket_id: "gemini-weekly".to_owned(),
+                group_name: "Gemini".to_owned(),
+                remaining_fraction: 0.90,
+                reset_at_unix: Some(now + 604_800),
+                updated_at_unix: now + 5,
+            }],
+            now + 5,
+        );
+        assert!(
+            !store.accounts()[0]
+                .weekly_usage
+                .contains_key("gemini-argon-wtu-weekly")
+        );
+        let gemini = &store.accounts()[0].weekly_usage["gemini-weekly"];
+        assert_eq!(gemini.by_model["gemini-4-argon-high"].requests, 1);
     }
 }
