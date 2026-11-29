@@ -1702,6 +1702,12 @@ async fn execute_passthrough_loop(
                         let mut next_excluded = ctx.excluded.clone();
                         next_excluded.insert(snap.email.clone());
                         store.has_eligible_for(Some(m), &next_excluded, check_now)
+                            || store.has_higher_tier_usage_fallback(
+                                &snap.email,
+                                m,
+                                &next_excluded,
+                                check_now,
+                            )
                     } else {
                         false
                     };

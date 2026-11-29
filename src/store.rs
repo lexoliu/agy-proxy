@@ -548,6 +548,25 @@ impl AccountRecord {
             .is_none_or(|set| set.contains(model))
     }
 
+    /// Ranks the observed subscription tier (`ULTRA` > `ULTRA-LITE` > `PRO`/other paid >
+    /// unobserved > `FREE`) so exhausted `/usage` fallbacks and uncaptured catalog queries
+    /// prefer the pool's highest tier.
+    pub(crate) fn tier_rank(&self) -> u8 {
+        match self
+            .account_tier
+            .as_deref()
+            .and_then(format_tier_label)
+            .as_deref()
+        {
+            Some("ULTRA") => 4,
+            Some("ULTRA-LITE") => 3,
+            Some("PRO") => 2,
+            Some("FREE") => 0,
+            Some(_) => 2,
+            None => 1,
+        }
+    }
+
     /// Clears expired cooldowns and temporary disables at `now` (permanent bans and verification holds remain).
     pub fn prune_expired(&mut self, now: u64) {
         if !matches!(
@@ -1418,8 +1437,11 @@ impl AccountStore {
     /// `fetchAvailableModels`-style requests, so the client's model list reflects the
     /// pool's full capability rather than whichever account happens to be fill-first
     /// (e.g. an Ultra account behind five Pro accounts still answers the catalog).
-    /// Equal-width ties prefer an account with a fresh access token, then the lowest
-    /// index; returns `None` when no account is currently usable at all.
+    /// When a strictly higher-tier account has no captured catalog yet (for instance
+    /// after a plan upgrade invalidated its previous capture), it is selected first so
+    /// its wider catalog can be captured. Equal-width ties prefer higher tier, then a
+    /// fresh access token, then the lowest index; returns `None` when no account is
+    /// currently usable at all.
     pub fn select_for_model_catalog(
         &mut self,
         excluded: &HashSet<String>,
@@ -1428,20 +1450,55 @@ impl AccountStore {
         for acc in &mut self.accounts {
             acc.prune_expired(now);
         }
-        let mut best: Option<(usize, usize, bool)> = None;
+        let max_captured_tier = self
+            .accounts
+            .iter()
+            .filter(|acc| {
+                !excluded.contains(&acc.email)
+                    && acc.is_eligible_at(None, now)
+                    && acc.available_models.is_some()
+            })
+            .map(AccountRecord::tier_rank)
+            .max();
+        if let Some(captured_tier) = max_captured_tier {
+            let mut uncaptured: Option<(usize, u8, bool)> = None;
+            for (idx, acc) in self.accounts.iter().enumerate() {
+                if excluded.contains(&acc.email)
+                    || !acc.is_eligible_at(None, now)
+                    || acc.available_models.is_some()
+                {
+                    continue;
+                }
+                let rank = acc.tier_rank();
+                if rank <= captured_tier {
+                    continue;
+                }
+                let fresh_token = acc.expires_at_unix > now.saturating_add(60);
+                if uncaptured.is_none_or(|(_, best_rank, best_fresh)| {
+                    (rank, fresh_token) > (best_rank, best_fresh)
+                }) {
+                    uncaptured = Some((idx, rank, fresh_token));
+                }
+            }
+            if let Some((idx, _, _)) = uncaptured {
+                return Some(AccountSnapshot::from_record(idx, &self.accounts[idx]));
+            }
+        }
+        let mut best: Option<(usize, usize, u8, bool)> = None;
         for (idx, acc) in self.accounts.iter().enumerate() {
             if excluded.contains(&acc.email) || !acc.is_eligible_at(None, now) {
                 continue;
             }
             let size = acc.available_models.as_ref().map_or(0, |m| m.len());
+            let rank = acc.tier_rank();
             let fresh_token = acc.expires_at_unix > now.saturating_add(60);
-            if best.is_none_or(|(_, best_size, best_fresh)| {
-                (size, fresh_token) > (best_size, best_fresh)
+            if best.is_none_or(|(_, best_size, best_rank, best_fresh)| {
+                (size, rank, fresh_token) > (best_size, best_rank, best_fresh)
             }) {
-                best = Some((idx, size, fresh_token));
+                best = Some((idx, size, rank, fresh_token));
             }
         }
-        best.map(|(idx, _, _)| AccountSnapshot::from_record(idx, &self.accounts[idx]))
+        best.map(|(idx, _, _, _)| AccountSnapshot::from_record(idx, &self.accounts[idx]))
     }
 
     /// Picks the lowest-index account eligible for `model` that is not in `excluded`.
@@ -1536,8 +1593,33 @@ impl AccountStore {
             .any(|a| !excluded.contains(&a.email) && a.is_eligible_at(model, now))
     }
 
-    /// Routes `/usage` and metadata queries to the active model's fill-first account,
-    /// falling back to the earliest-resetting non-disabled account if all are cooled down.
+    /// Returns true if a non-excluded, non-disabled account supporting `model` has a
+    /// strictly higher subscription tier than `current_email`.
+    pub(crate) fn has_higher_tier_usage_fallback(
+        &self,
+        current_email: &str,
+        model: &str,
+        excluded: &HashSet<String>,
+        now: u64,
+    ) -> bool {
+        let current_rank = self
+            .accounts
+            .iter()
+            .find(|a| a.email.eq_ignore_ascii_case(current_email))
+            .map_or(0, AccountRecord::tier_rank);
+        self.accounts.iter().any(|a| {
+            !excluded.contains(&a.email)
+                && a.is_eligible_at(None, now)
+                && a.supports_model(model)
+                && a.tier_rank() > current_rank
+        })
+    }
+
+    /// Routes `/usage` and metadata queries to the active model's fill-first account.
+    /// When every account capable of serving `active_model` is cooled down, falls back
+    /// to the highest-tier non-disabled account that supports `active_model` (preferring
+    /// Ultra over Pro/Free, then earliest reset, then lowest index), only widening to
+    /// accounts that do not support `active_model` if none support it at all.
     pub fn select_for_usage_or_metadata(
         &mut self,
         active_model: Option<&str>,
@@ -1550,13 +1632,24 @@ impl AccountStore {
                 let Some(model) = active_model else {
                     return Err(err);
                 };
-                if let Some((idx, acc)) = self
-                    .accounts
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, a)| !excluded.contains(&a.email) && a.is_eligible_at(None, now))
-                    .min_by_key(|(idx, a)| (a.cooldown_until_for(model, now).unwrap_or(0), *idx))
-                {
+                let pick_best = |require_support: bool| {
+                    self.accounts
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, a)| {
+                            !excluded.contains(&a.email)
+                                && a.is_eligible_at(None, now)
+                                && (!require_support || a.supports_model(model))
+                        })
+                        .min_by_key(|(idx, a)| {
+                            (
+                                std::cmp::Reverse(a.tier_rank()),
+                                a.cooldown_until_for(model, now).unwrap_or(0),
+                                *idx,
+                            )
+                        })
+                };
+                if let Some((idx, acc)) = pick_best(true).or_else(|| pick_best(false)) {
                     return Ok(AccountSnapshot::from_record(idx, acc));
                 }
                 Err(err)
@@ -4020,5 +4113,138 @@ mod tests {
         );
         assert!(!store.clear_location_cooldown("free@example.com"));
         assert!(!store.is_account_eligible("free@example.com", None, now + 10));
+    }
+
+    #[test]
+    fn exhausted_usage_fallback_skips_unsupported_ready_account_and_prefers_ultra_over_pro() {
+        let mut pro = dummy_account("pro@example.com");
+        pro.account_tier = Some("free-tier+g1-pro-tier".to_owned());
+        let mut ultra = dummy_account("ultra@example.com");
+        ultra.account_tier = Some("free-tier+g1-ultra-tier".to_owned());
+        let mut free = dummy_account("free@example.com");
+        free.account_tier = Some("free-tier".to_owned());
+
+        let mut store =
+            AccountStore::new(PathBuf::from("/tmp/unused.json"), vec![pro, ultra, free]);
+        let empty = HashSet::new();
+        let now = 1_000u64;
+
+        // Free account is READY but does not support `gemini-4-neon-high`.
+        store.mark_model_unsupported("free@example.com", "gemini-4-neon-high");
+        store.mark_group_cooldown(
+            "pro@example.com",
+            "gemini",
+            Duration::from_secs(60),
+            "exhausted".to_owned(),
+            now,
+        );
+        store.mark_group_cooldown(
+            "ultra@example.com",
+            "gemini",
+            Duration::from_secs(3_600),
+            "exhausted".to_owned(),
+            now,
+        );
+
+        // Must ignore the READY Free account that cannot serve the model, and pick Ultra
+        // over Pro even though Pro has lower index and shorter cooldown.
+        assert_eq!(
+            store
+                .select_for_usage_or_metadata(Some("gemini-4-neon-high"), &empty, now + 10)
+                .unwrap()
+                .email,
+            "ultra@example.com"
+        );
+
+        // When all tiers support a shared model and every tier is exhausted, Ultra wins.
+        store.mark_group_cooldown(
+            "free@example.com",
+            "gemini",
+            Duration::from_secs(30),
+            "exhausted".to_owned(),
+            now,
+        );
+        assert_eq!(
+            store
+                .select_for_usage_or_metadata(Some("gemini-3.8-flash-medium"), &empty, now + 10)
+                .unwrap()
+                .email,
+            "ultra@example.com"
+        );
+
+        // Within the same Ultra tier, the earliest-resetting Ultra account wins.
+        let mut ultra2 = dummy_account("ultra2@example.com");
+        ultra2.account_tier = Some("free-tier+g1-ultra-tier".to_owned());
+        store.upsert_account(ultra2);
+        store.mark_group_cooldown(
+            "ultra2@example.com",
+            "gemini",
+            Duration::from_secs(120),
+            "exhausted".to_owned(),
+            now,
+        );
+        assert_eq!(
+            store
+                .select_for_usage_or_metadata(Some("gemini-4-neon-high"), &empty, now + 10)
+                .unwrap()
+                .email,
+            "ultra2@example.com"
+        );
+
+        // When no account supports the active model at all, fallback still picks the
+        // earliest-resetting Ultra account rather than dropping to Pro or Free.
+        for email in [
+            "pro@example.com",
+            "ultra@example.com",
+            "ultra2@example.com",
+            "free@example.com",
+        ] {
+            store.mark_model_unsupported(email, "retired-model");
+        }
+        assert_eq!(
+            store
+                .select_for_usage_or_metadata(Some("retired-model"), &empty, now + 10)
+                .unwrap()
+                .email,
+            "ultra2@example.com"
+        );
+    }
+
+    #[test]
+    fn model_catalog_selects_uncaptured_higher_tier_account_after_upgrade() {
+        let mut ultra = dummy_account("ultra@example.com");
+        ultra.account_tier = Some("free-tier+g1-ultra-tier".to_owned());
+        let mut pro = dummy_account("pro@example.com");
+        pro.account_tier = Some("free-tier+g1-pro-tier".to_owned());
+
+        let mut store = AccountStore::new(PathBuf::from("/tmp/unused.json"), vec![pro, ultra]);
+        let empty = HashSet::new();
+        let now = 1_000u64;
+
+        // Pro already has a captured catalog; upgraded Ultra has `available_models = None`.
+        store.update_available_models(
+            "pro@example.com",
+            ["m-a", "m-b", "m-c"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        );
+        assert_eq!(
+            store.select_for_model_catalog(&empty, now).unwrap().email,
+            "ultra@example.com"
+        );
+
+        // Once Ultra captures its catalog, standard widest-catalog selection applies.
+        store.update_available_models(
+            "ultra@example.com",
+            ["m-a", "m-b", "m-c", "m-ultra"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        );
+        assert_eq!(
+            store.select_for_model_catalog(&empty, now).unwrap().email,
+            "ultra@example.com"
+        );
     }
 }

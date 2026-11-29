@@ -4418,3 +4418,151 @@ async fn load_code_assist_location_ineligible_fails_over_without_verification_di
     up_handle.abort();
     let _ = std::fs::remove_file(&tmp);
 }
+
+#[tokio::test]
+async fn exhausted_usage_in_mixed_tier_pool_shows_ultra_and_hops_from_pro() {
+    let tmp = std::env::temp_dir().join(format!(
+        "agy_proxy_usage_tier_{}.json",
+        uuid::Uuid::new_v4()
+    ));
+
+    let (up_url, log, up_handle) = start_mock_upstream(move |call: RecordedCall| async move {
+        if call.path_and_query.contains("retrieveUserQuotaSummary") {
+            let (tag, models, frac) = match call.auth.as_deref() {
+                Some("Bearer tok-ultra") => (
+                    "ultra",
+                    json!(["gemini-4-neon-high", "gemini-4-hydrogen", "gemini-3.8-flash"]),
+                    0.0,
+                ),
+                Some("Bearer tok-pro") => ("pro", json!(["gemini-4-neon-high"]), 0.0),
+                _ => ("free", json!(["gemini-4-hydrogen", "gemini-3.8-flash"]), 1.0),
+            };
+            let body = json!({
+                "tierMarker": tag,
+                "groups": [
+                    {
+                        "displayName": "Gemini Models",
+                        "modelIds": models,
+                        "buckets": [
+                            {"bucketId": "gemini-weekly", "remainingFraction": frac, "resetTime": "2099-01-07T00:00:00Z"}
+                        ]
+                    },
+                    {
+                        "displayName": "Claude and GPT models",
+                        "buckets": [
+                            {"bucketId": "3p-weekly", "remainingFraction": 0.75, "resetTime": "2099-01-07T00:00:00Z"}
+                        ]
+                    }
+                ]
+            });
+            return Response::new(Body::from(body.to_string()));
+        }
+        make_sse_response(&[json!({
+            "response": {
+                "candidates": [{"content": {"parts": [{"text": "SONNET_OK"}]}}],
+                "usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 10, "totalTokenCount": 60}
+            }
+        })])
+    })
+    .await;
+
+    let mut pro = make_account("pro@gmail.com", "tok-pro", "proj-pro");
+    pro.account_tier = Some("free-tier+g1-pro-tier".to_owned());
+    let mut ultra = make_account("ultra@gmail.com", "tok-ultra", "proj-ultra");
+    ultra.account_tier = Some("free-tier+g1-ultra-tier".to_owned());
+    let mut free = make_account("free@gmail.com", "tok-free", "proj-free");
+    free.account_tier = Some("free-tier".to_owned());
+    free.unsupported_models
+        .insert("gemini-4-neon-high".to_owned());
+
+    let (proxy_url, store, proxy_handle) =
+        start_proxy(up_url, vec![pro, ultra, free], tmp.clone()).await;
+    let client = reqwest::Client::new();
+
+    // Seed active_model = gemini-4-neon-high; Ultra is already known cooled, while Pro
+    // has not yet been marked cooled (so `/usage` hits Pro first and discovers 0%).
+    {
+        let now = agy_proxy::store::now_unix();
+        let mut s = store.write().await;
+        s.note_active_model("gemini-4-neon-high", true);
+        s.mark_group_cooldown(
+            "ultra@gmail.com",
+            "gemini",
+            std::time::Duration::from_secs(3_600),
+            "exhausted".to_owned(),
+            now,
+        );
+    }
+
+    // 1. `/usage` discovers Pro is at 0% with no eligible account left for gemini-4-neon-high,
+    //    so it must hop to Ultra (not stop at Pro, and never fall back to READY Free).
+    let resp1 = client
+        .post(format!("{proxy_url}/v1internal:retrieveUserQuotaSummary"))
+        .header("content-type", "application/json")
+        .body(r#"{"project":"proj-pro"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    let body1: serde_json::Value = resp1.json().await.unwrap();
+    assert_eq!(body1["tierMarker"], "ultra");
+
+    // 2. Subsequent `/usage` when both Pro and Ultra are already cooled must go straight
+    //    to Ultra, never to the READY Free account that lacks `gemini-4-neon-high`.
+    let calls_before = log.calls.lock().await.len();
+    let resp2 = client
+        .post(format!("{proxy_url}/v1internal:retrieveUserQuotaSummary"))
+        .header("content-type", "application/json")
+        .body(r#"{"project":"proj-pro"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let body2: serde_json::Value = resp2.json().await.unwrap();
+    assert_eq!(body2["tierMarker"], "ultra");
+    {
+        let calls = log.calls.lock().await;
+        assert_eq!(calls.len(), calls_before + 1);
+        assert_eq!(
+            calls.last().unwrap().auth.as_deref(),
+            Some("Bearer tok-ultra")
+        );
+    }
+
+    // 3. Even when every account's `gemini` group is exhausted, switching to `claude-sonnet-5-5-high`
+    //    (the independent `3p` group) succeeds immediately.
+    {
+        let now = agy_proxy::store::now_unix();
+        let mut s = store.write().await;
+        s.mark_group_cooldown(
+            "free@gmail.com",
+            "gemini",
+            std::time::Duration::from_secs(3_600),
+            "exhausted".to_owned(),
+            now,
+        );
+    }
+    let sonnet_resp = client
+        .post(format!(
+            "{proxy_url}/v1internal:streamGenerateContent?alt=sse"
+        ))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::to_vec(&json!({
+                "project": "proj-pro",
+                "model": "claude-sonnet-5-5-high",
+                "request": { "contents": [{"role": "user", "parts": [{"text": "hi"}]}] }
+            }))
+            .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sonnet_resp.status(), StatusCode::OK);
+    let sonnet_body = sonnet_resp.text().await.unwrap();
+    assert!(sonnet_body.contains("SONNET_OK"));
+
+    proxy_handle.abort();
+    up_handle.abort();
+    let _ = std::fs::remove_file(&tmp);
+}
