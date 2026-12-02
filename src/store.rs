@@ -12,26 +12,31 @@ use crate::detector::normalize_model_id;
 use crate::error::ProxyError;
 use crate::pricing::{
     FULL_CYCLE_BASELINE_MIN, ModelPricing, WeeklyBucketReport, evaluate_weekly_bucket,
+    pricing_for_model,
 };
 
 /// Upstream 5-hour rolling quota window duration in seconds (5 * 3600).
 pub const FIVE_HOUR_WINDOW_SECS: u64 = 5 * 3_600;
-/// Default lowest-cost Gemini model used to start a `gemini-5h` window.
-pub const DEFAULT_GEMINI_WARMUP_MODEL: &str = "gemini-3.8-flash-low";
-/// Default lowest-cost 3p model used to start a `3p-5h` window.
+/// Upstream 7-day rolling weekly quota window duration in seconds (7 * 86400).
+pub const WEEKLY_WINDOW_SECS: u64 = 7 * 86_400;
+/// Default lowest-cost Gemini model used to start a `gemini` quota window when catalog has not been captured yet.
+pub const DEFAULT_GEMINI_WARMUP_MODEL: &str = "gemini-4-hydrogen-low";
+/// Default lowest-cost 3p model used to start a `3p` quota window when catalog has not been captured yet.
 pub const DEFAULT_3P_WARMUP_MODEL: &str = "claude-sonnet-5-5-low";
 /// Margin in seconds for distinguishing an unstarted rolling `+5h` reset timestamp from a ticking window.
 const FIVE_HOUR_IDLE_TOLERANCE_SECS: u64 = 60;
-/// Grace period in seconds after starting a 5h window so an immediate `/usage` check keeps it active.
-const FIVE_HOUR_POST_START_GRACE_SECS: u64 = 120;
-/// Max age in seconds before a cached idle 5h quota bucket triggers a `/usage` precheck prior to warmup.
-const FIVE_HOUR_PRECHECK_STALE_SECS: u64 = 60;
+/// Margin in seconds for distinguishing an unstarted rolling `+7d` weekly reset timestamp from a ticking window.
+const WEEKLY_IDLE_TOLERANCE_SECS: u64 = 300;
+/// Grace period in seconds after starting a quota window so an immediate `/usage` check keeps it active.
+const WINDOW_POST_START_GRACE_SECS: u64 = 120;
+/// Max age in seconds before a cached idle quota bucket triggers a `/usage` precheck prior to warmup.
+const WINDOW_PRECHECK_STALE_SECS: u64 = 60;
 /// Jitter tolerance in seconds when comparing weekly `reset_at_unix` timestamps within the same cycle.
 const WEEKLY_RESET_JITTER_SECS: u64 = 3_600;
 /// Minimum upward jump in weekly `remaining_fraction` treated as a weekly quota replenishment.
 const WEEKLY_REPLENISH_JUMP: f64 = 0.05;
 
-/// Runtime operator settings for automatic 5-hour quota window refresh triggered on real traffic.
+/// Runtime operator settings for automatic 5-hour and weekly quota window refresh triggered on real traffic.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AutoRefreshConfig {
     #[serde(default)]
@@ -128,16 +133,19 @@ impl AutoRefreshConfig {
     }
 }
 
-/// Classification of an account's 5-hour quota window for a given quota group.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Classification of an account's 5-hour / weekly quota window for a given quota group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum FiveHourWindowState {
-    /// The 5-hour countdown is already active and will reset at `reset_at_unix`.
+    /// All tracked quota windows for this group are active; `reset_at_unix` is the earliest reset.
     Active { reset_at_unix: u64 },
-    /// The 5-hour bucket is idle/unstarted (or expired) and eligible for a minimal warmup request.
+    /// At least one quota window (5h or weekly) is idle/unstarted (or expired) and eligible for warmup.
     NeedsRefresh { needs_quota_precheck: bool },
-    /// Account/group is disabled, pending recovery, cooled down, or out of weekly quota.
-    Ineligible,
+    /// Account/group is disabled, pending recovery, cooled down, missing a supported model, or out of weekly quota.
+    Ineligible {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
 }
 
 /// An `(account, group, model)` tuple ready to be warmed up by auto-refresh.
@@ -350,6 +358,9 @@ pub struct AccountRecord {
     /// Confirmed or locally observed end timestamps for active 5h quota windows, keyed by quota group.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub five_hour_window_until: BTreeMap<String, u64>,
+    /// Confirmed or locally observed end timestamps for active 7-day weekly quota windows, keyed by quota group.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub weekly_window_until: BTreeMap<String, u64>,
     /// Per-weekly-bucket usage and quota-sync baselines, keyed by weekly `bucket_id` (e.g. `"gemini-weekly"`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub weekly_usage: BTreeMap<String, WeeklyCycleUsage>,
@@ -588,124 +599,314 @@ impl AccountRecord {
         self.group_cooldowns.retain(|_, info| info.until_unix > now);
         self.model_cooldowns.retain(|_, info| info.until_unix > now);
         self.five_hour_window_until.retain(|_, until| *until > now);
+        self.weekly_window_until.retain(|_, until| *until > now);
     }
 
-    /// Evaluates whether this account's 5-hour quota window for `group` is active, idle, or ineligible at `now`.
+    /// Extracts CLI-selectable model IDs from `catalog_response.agentModelSorts` in catalog order.
+    fn catalog_agent_model_ids(&self) -> Vec<String> {
+        let Some(sorts) = self
+            .catalog_response
+            .as_ref()
+            .and_then(|c| c.get("agentModelSorts"))
+            .and_then(|v| v.as_array())
+        else {
+            return Vec::new();
+        };
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for sort in sorts {
+            let Some(groups) = sort.get("groups").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            for group in groups {
+                let Some(ids) = group.get("modelIds").and_then(|v| v.as_array()) else {
+                    continue;
+                };
+                for raw in ids {
+                    let Some(id) = raw.as_str().map(normalize_model_id) else {
+                        continue;
+                    };
+                    if !id.is_empty() && seen.insert(id.to_owned()) {
+                        out.push(id.to_owned());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Resolves the lowest-cost supported warmup model for `group` on this account.
+    /// Honors `preferred` when supported; otherwise picks dynamically from the account's
+    /// captured `catalog_response` (`agentModelSorts`) or `available_models` so retired
+    /// upstream models never silently disable auto-refresh.
+    pub fn resolve_warmup_model(
+        &self,
+        group: &str,
+        preferred: &str,
+        pricing_overrides: &BTreeMap<String, ModelPricing>,
+    ) -> Option<String> {
+        if self.supports_model(preferred)
+            && effective_quota_group_for_buckets(preferred, &self.quota_buckets) == group
+        {
+            return Some(preferred.to_owned());
+        }
+
+        let catalog_ids = self.catalog_agent_model_ids();
+        if let Some(best) = catalog_ids
+            .iter()
+            .filter(|id| {
+                self.supports_model(id)
+                    && effective_quota_group_for_buckets(id, &self.quota_buckets) == group
+            })
+            .min_by_key(|id| warmup_model_rank(id, pricing_overrides))
+        {
+            return Some(best.clone());
+        }
+
+        if let Some(ref available) = self.available_models {
+            if let Some(best) = available
+                .iter()
+                .filter(|id| {
+                    self.supports_model(id)
+                        && !is_auxiliary_model(id)
+                        && effective_quota_group_for_buckets(id, &self.quota_buckets) == group
+                })
+                .min_by_key(|id| warmup_model_rank(id, pricing_overrides))
+            {
+                return Some(best.clone());
+            }
+            return None;
+        }
+
+        let fallback = match group {
+            "gemini" => Some(DEFAULT_GEMINI_WARMUP_MODEL),
+            "3p" => Some(DEFAULT_3P_WARMUP_MODEL),
+            _ => None,
+        };
+        fallback
+            .filter(|m| self.supports_model(m))
+            .map(str::to_owned)
+    }
+
+    /// Resolves the probe model for this account: `default_model` if supported, then
+    /// `fallback_model`, then the best non-auxiliary Gemini model from the captured catalog.
+    pub fn resolve_probe_model(
+        &self,
+        default_model: &str,
+        fallback_model: &str,
+        pricing_overrides: &BTreeMap<String, ModelPricing>,
+    ) -> String {
+        if self.supports_model(default_model) {
+            return default_model.to_owned();
+        }
+        if self.supports_model(fallback_model) {
+            return fallback_model.to_owned();
+        }
+
+        let catalog_ids = self.catalog_agent_model_ids();
+        if let Some(best) = catalog_ids
+            .iter()
+            .filter(|id| {
+                self.supports_model(id)
+                    && !is_auxiliary_model(id)
+                    && effective_quota_group_for_buckets(id, &self.quota_buckets) == "gemini"
+            })
+            .min_by_key(|id| probe_fallback_model_rank(id, pricing_overrides))
+        {
+            return best.clone();
+        }
+
+        if let Some(ref available) = self.available_models
+            && let Some(best) = available
+                .iter()
+                .filter(|id| {
+                    self.supports_model(id)
+                        && !is_auxiliary_model(id)
+                        && effective_quota_group_for_buckets(id, &self.quota_buckets) == "gemini"
+                })
+                .min_by_key(|id| probe_fallback_model_rank(id, pricing_overrides))
+        {
+            return best.clone();
+        }
+
+        default_model.to_owned()
+    }
+
+    /// Resolves the effective warmup model and evaluates whether this account's 5-hour
+    /// or weekly quota windows for `group` are active, idle/expired, or ineligible at `now`.
+    pub fn evaluate_auto_refresh_window(
+        &self,
+        group: &str,
+        preferred_warmup_model: &str,
+        pricing_overrides: &BTreeMap<String, ModelPricing>,
+        now: u64,
+    ) -> (String, FiveHourWindowState) {
+        if self.is_account_disabled_at(now) {
+            return (
+                preferred_warmup_model.to_owned(),
+                FiveHourWindowState::Ineligible {
+                    reason: Some(self.status_summary_at(now)),
+                },
+            );
+        }
+        if self.pending_recovery_test {
+            return (
+                preferred_warmup_model.to_owned(),
+                FiveHourWindowState::Ineligible {
+                    reason: Some("pending recovery test".to_owned()),
+                },
+            );
+        }
+        if let Some(ref c) = self.global_cooldown
+            && c.until_unix > now
+        {
+            return (
+                preferred_warmup_model.to_owned(),
+                FiveHourWindowState::Ineligible {
+                    reason: Some(format!("global cooldown: {}", c.reason)),
+                },
+            );
+        }
+        if let Some(c) = self.group_cooldowns.get(group)
+            && c.until_unix > now
+        {
+            return (
+                preferred_warmup_model.to_owned(),
+                FiveHourWindowState::Ineligible {
+                    reason: Some(format!("group:{group} cooldown: {}", c.reason)),
+                },
+            );
+        }
+
+        let Some(model) =
+            self.resolve_warmup_model(group, preferred_warmup_model, pricing_overrides)
+        else {
+            return (
+                preferred_warmup_model.to_owned(),
+                FiveHourWindowState::Ineligible {
+                    reason: Some(format!("no supported {group} warmup model in catalog")),
+                },
+            );
+        };
+
+        if let Some(c) = self.model_cooldowns.get(&model)
+            && c.until_unix > now
+        {
+            return (
+                model,
+                FiveHourWindowState::Ineligible {
+                    reason: Some(format!("model cooldown: {}", c.reason)),
+                },
+            );
+        }
+
+        let weekly_id = format!("{group}-weekly");
+        let bucket_weekly = self.quota_buckets.iter().find(|b| b.bucket_id == weekly_id);
+        if let Some(weekly) = bucket_weekly
+            && weekly.remaining_fraction <= 0.0
+            && weekly.reset_at_unix.is_none_or(|ts| ts > now)
+        {
+            return (
+                model,
+                FiveHourWindowState::Ineligible {
+                    reason: Some(format!("{weekly_id} exhausted")),
+                },
+            );
+        }
+
+        let bucket_5h_id = format!("{group}-5h");
+        let bucket_5h = self
+            .quota_buckets
+            .iter()
+            .find(|b| b.bucket_id == bucket_5h_id);
+
+        if bucket_5h.is_none() && bucket_weekly.is_none() {
+            if !self.quota_buckets.is_empty() {
+                return (
+                    model,
+                    FiveHourWindowState::Ineligible {
+                        reason: Some(format!("no {group} quota bucket on tier")),
+                    },
+                );
+            }
+            let tracked_until = [
+                self.five_hour_window_until.get(group).copied(),
+                self.weekly_window_until.get(group).copied(),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|&u| u > now)
+            .min();
+            return match tracked_until {
+                Some(reset_at_unix) => (model, FiveHourWindowState::Active { reset_at_unix }),
+                None => (
+                    model,
+                    FiveHourWindowState::NeedsRefresh {
+                        needs_quota_precheck: true,
+                    },
+                ),
+            };
+        }
+
+        let state_5h = bucket_5h.map(|b| {
+            eval_rolling_bucket_state(
+                b,
+                self.five_hour_window_until.get(group).copied(),
+                FIVE_HOUR_WINDOW_SECS,
+                FIVE_HOUR_IDLE_TOLERANCE_SECS,
+                now,
+            )
+        });
+        let state_weekly = bucket_weekly.map(|b| {
+            eval_rolling_bucket_state(
+                b,
+                self.weekly_window_until.get(group).copied(),
+                WEEKLY_WINDOW_SECS,
+                WEEKLY_IDLE_TOLERANCE_SECS,
+                now,
+            )
+        });
+
+        let mut needs_refresh = false;
+        let mut needs_precheck = false;
+        let mut earliest_reset: Option<u64> = None;
+        for st in [state_5h, state_weekly].into_iter().flatten() {
+            match st {
+                RollingWindowState::NeedsRefresh {
+                    needs_quota_precheck,
+                } => {
+                    needs_refresh = true;
+                    needs_precheck |= needs_quota_precheck;
+                }
+                RollingWindowState::Active { reset_at_unix } => {
+                    earliest_reset =
+                        Some(earliest_reset.map_or(reset_at_unix, |cur| cur.min(reset_at_unix)));
+                }
+            }
+        }
+
+        let state = if needs_refresh {
+            FiveHourWindowState::NeedsRefresh {
+                needs_quota_precheck: needs_precheck,
+            }
+        } else {
+            FiveHourWindowState::Active {
+                reset_at_unix: earliest_reset.unwrap_or(now),
+            }
+        };
+        (model, state)
+    }
+
+    /// Evaluates whether this account's 5-hour or weekly quota window for `group` is
+    /// active, idle, or ineligible at `now`.
     pub fn five_hour_window_state(
         &self,
         group: &str,
         warmup_model: &str,
         now: u64,
     ) -> FiveHourWindowState {
-        if self.is_account_disabled_at(now) || self.pending_recovery_test {
-            return FiveHourWindowState::Ineligible;
-        }
-        if !self.supports_model(warmup_model) {
-            return FiveHourWindowState::Ineligible;
-        }
-        if self
-            .global_cooldown
-            .as_ref()
-            .is_some_and(|c| c.until_unix > now)
-        {
-            return FiveHourWindowState::Ineligible;
-        }
-        if self
-            .group_cooldowns
-            .get(group)
-            .is_some_and(|c| c.until_unix > now)
-        {
-            return FiveHourWindowState::Ineligible;
-        }
-        if self
-            .model_cooldowns
-            .get(warmup_model)
-            .is_some_and(|c| c.until_unix > now)
-        {
-            return FiveHourWindowState::Ineligible;
-        }
-        let weekly_id = format!("{group}-weekly");
-        if let Some(weekly) = self.quota_buckets.iter().find(|b| b.bucket_id == weekly_id)
-            && weekly.remaining_fraction <= 0.0
-            && weekly.reset_at_unix.is_none_or(|ts| ts > now)
-        {
-            return FiveHourWindowState::Ineligible;
-        }
-
-        if let Some(&until) = self.five_hour_window_until.get(group)
-            && until > now
-        {
-            return FiveHourWindowState::Active {
-                reset_at_unix: until,
-            };
-        }
-
-        let bucket_5h_id = format!("{group}-5h");
-        let Some(bucket) = self
-            .quota_buckets
-            .iter()
-            .find(|b| b.bucket_id == bucket_5h_id)
-        else {
-            // `/usage` already reported this account's buckets and the tier simply has
-            // no 5h rolling window for the group (e.g. Free's weekly-only quotas), so
-            // there is no idle window to warm up. Empty buckets mean never probed.
-            if !self.quota_buckets.is_empty() {
-                return FiveHourWindowState::Ineligible;
-            }
-            return FiveHourWindowState::NeedsRefresh {
-                needs_quota_precheck: true,
-            };
-        };
-
-        if bucket.remaining_fraction < 1.0 {
-            return match bucket.reset_at_unix {
-                Some(reset_ts) if reset_ts > now => FiveHourWindowState::Active {
-                    reset_at_unix: reset_ts,
-                },
-                Some(_) => FiveHourWindowState::NeedsRefresh {
-                    needs_quota_precheck: true,
-                },
-                None => {
-                    let est_until = bucket.updated_at_unix.saturating_add(FIVE_HOUR_WINDOW_SECS);
-                    if est_until > now {
-                        FiveHourWindowState::Active {
-                            reset_at_unix: est_until,
-                        }
-                    } else {
-                        FiveHourWindowState::NeedsRefresh {
-                            needs_quota_precheck: true,
-                        }
-                    }
-                }
-            };
-        }
-
-        match bucket.reset_at_unix {
-            Some(reset_ts) if reset_ts <= now => FiveHourWindowState::NeedsRefresh {
-                needs_quota_precheck: true,
-            },
-            Some(reset_ts) => {
-                let window_delta = reset_ts.saturating_sub(bucket.updated_at_unix);
-                if window_delta < FIVE_HOUR_WINDOW_SECS - FIVE_HOUR_IDLE_TOLERANCE_SECS {
-                    FiveHourWindowState::Active {
-                        reset_at_unix: reset_ts,
-                    }
-                } else {
-                    let stale =
-                        now.saturating_sub(bucket.updated_at_unix) > FIVE_HOUR_PRECHECK_STALE_SECS;
-                    FiveHourWindowState::NeedsRefresh {
-                        needs_quota_precheck: stale,
-                    }
-                }
-            }
-            None => {
-                let stale =
-                    now.saturating_sub(bucket.updated_at_unix) > FIVE_HOUR_PRECHECK_STALE_SECS;
-                FiveHourWindowState::NeedsRefresh {
-                    needs_quota_precheck: stale,
-                }
-            }
-        }
+        self.evaluate_auto_refresh_window(group, warmup_model, &BTreeMap::new(), now)
+            .1
     }
 
     /// Formats a clear health/cooldown summary at `now`.
@@ -1319,7 +1520,7 @@ impl AccountStore {
         Ok(next)
     }
 
-    /// Lists all `(account, group, model)` pairs whose 5-hour window is currently idle/unstarted at `now`.
+    /// Lists all `(account, group, model)` pairs whose 5-hour or weekly window is currently idle/unstarted at `now`.
     pub fn auto_refresh_candidates(
         &self,
         cfg: &AutoRefreshConfig,
@@ -1328,17 +1529,23 @@ impl AccountStore {
         let mut out = Vec::new();
         for acc in &self.accounts {
             for group in &cfg.groups {
-                let Some(model) = cfg.model_for_group(group) else {
+                let Some(configured_model) = cfg.model_for_group(group) else {
                     continue;
                 };
+                let (model, state) = acc.evaluate_auto_refresh_window(
+                    group,
+                    configured_model,
+                    &self.pricing_overrides,
+                    now,
+                );
                 if let FiveHourWindowState::NeedsRefresh {
                     needs_quota_precheck,
-                } = acc.five_hour_window_state(group, model, now)
+                } = state
                 {
                     out.push(AutoRefreshCandidate {
                         email: acc.email.clone(),
                         group: group.clone(),
-                        model: model.to_owned(),
+                        model,
                         needs_quota_precheck,
                     });
                 }
@@ -1348,43 +1555,69 @@ impl AccountStore {
     }
 
     /// Records that a real generation request succeeded on `(email, group)` at `now`,
-    /// marking an idle 5h window active without extending an already-ticking window.
+    /// marking idle 5h and weekly windows active without extending already-ticking windows.
     pub fn note_five_hour_activity(&mut self, email: &str, group: &str, now: u64) -> bool {
         let Some(acc) = self.find_mut(email) else {
             return false;
         };
-        if acc
-            .five_hour_window_until
-            .get(group)
-            .is_some_and(|&until| until > now)
-        {
-            return false;
-        }
         let bucket_5h_id = format!("{group}-5h");
-        if let Some(b) = acc
-            .quota_buckets
-            .iter()
-            .find(|b| b.bucket_id == bucket_5h_id)
-            && let Some(reset_ts) = b.reset_at_unix
-            && reset_ts > now
-            && (b.remaining_fraction < 1.0
-                || reset_ts.saturating_sub(b.updated_at_unix)
-                    < FIVE_HOUR_WINDOW_SECS - FIVE_HOUR_IDLE_TOLERANCE_SECS)
-        {
-            acc.five_hour_window_until
-                .insert(group.to_owned(), reset_ts);
-            return true;
-        }
-        acc.five_hour_window_until
-            .insert(group.to_owned(), now.saturating_add(FIVE_HOUR_WINDOW_SECS));
-        true
+        let bucket_weekly_id = format!("{group}-weekly");
+        let changed_5h = note_rolling_window_activity(
+            &mut acc.five_hour_window_until,
+            &acc.quota_buckets,
+            group,
+            &bucket_5h_id,
+            FIVE_HOUR_WINDOW_SECS,
+            FIVE_HOUR_IDLE_TOLERANCE_SECS,
+            now,
+        );
+        let changed_weekly = note_rolling_window_activity(
+            &mut acc.weekly_window_until,
+            &acc.quota_buckets,
+            group,
+            &bucket_weekly_id,
+            WEEKLY_WINDOW_SECS,
+            WEEKLY_IDLE_TOLERANCE_SECS,
+            now,
+        );
+        changed_5h || changed_weekly
     }
 
-    /// Marks `(email, group)` as having started a fresh 5-hour window at `now`.
+    /// Marks `(email, group)` as having started fresh 5-hour and/or weekly windows at `now`
+    /// without overwriting any already-active window reset timestamp.
     pub fn mark_five_hour_window_started(&mut self, email: &str, group: &str, now: u64) {
-        if let Some(acc) = self.find_mut(email) {
+        let Some(acc) = self.find_mut(email) else {
+            return;
+        };
+        let bucket_5h_id = format!("{group}-5h");
+        let bucket_weekly_id = format!("{group}-weekly");
+        let has_5h = acc.quota_buckets.is_empty()
+            || acc
+                .quota_buckets
+                .iter()
+                .any(|b| b.bucket_id == bucket_5h_id);
+        if has_5h
+            && acc
+                .five_hour_window_until
+                .get(group)
+                .is_none_or(|&until| until <= now)
+        {
             acc.five_hour_window_until
                 .insert(group.to_owned(), now.saturating_add(FIVE_HOUR_WINDOW_SECS));
+        }
+        let has_weekly = acc.quota_buckets.is_empty()
+            || acc
+                .quota_buckets
+                .iter()
+                .any(|b| b.bucket_id == bucket_weekly_id);
+        if has_weekly
+            && acc
+                .weekly_window_until
+                .get(group)
+                .is_none_or(|&until| until <= now)
+        {
+            acc.weekly_window_until
+                .insert(group.to_owned(), now.saturating_add(WEEKLY_WINDOW_SECS));
         }
     }
 
@@ -1508,8 +1741,32 @@ impl AccountStore {
         excluded: &HashSet<String>,
         now: u64,
     ) -> Result<AccountSnapshot, SelectionFailure> {
+        self.select_fill_first_with_preference(model, None, excluded, now)
+    }
+
+    /// Picks `preferred_email` when it is eligible for `model` and not in `excluded`,
+    /// falling back to the lowest-index eligible account otherwise.
+    pub fn select_fill_first_with_preference(
+        &mut self,
+        model: Option<&str>,
+        preferred_email: Option<&str>,
+        excluded: &HashSet<String>,
+        now: u64,
+    ) -> Result<AccountSnapshot, SelectionFailure> {
         for acc in &mut self.accounts {
             acc.prune_expired(now);
+        }
+
+        if let Some(preferred) = preferred_email
+            && let Some((idx, acc)) = self
+                .accounts
+                .iter()
+                .enumerate()
+                .find(|(_, a)| a.email.eq_ignore_ascii_case(preferred))
+            && !excluded.contains(&acc.email)
+            && acc.is_eligible_at(model, now)
+        {
+            return Ok(AccountSnapshot::from_record(idx, acc));
         }
 
         for (idx, acc) in self.accounts.iter().enumerate() {
@@ -1690,6 +1947,7 @@ impl AccountStore {
                 record.unsupported_models = slot.unsupported_models.clone();
             }
             record.five_hour_window_until = slot.five_hour_window_until.clone();
+            record.weekly_window_until = slot.weekly_window_until.clone();
             record.weekly_usage = slot.weekly_usage.clone();
             *slot = record;
             return idx;
@@ -1899,34 +2157,25 @@ impl AccountStore {
                 }
             }
             let bucket_5h_id = format!("{group}-5h");
-            if let Some(b) = buckets.iter().find(|b| b.bucket_id == bucket_5h_id) {
-                let is_ticking = match b.reset_at_unix {
-                    Some(reset_ts) if reset_ts > now => {
-                        b.remaining_fraction < 1.0
-                            || reset_ts.saturating_sub(now)
-                                < FIVE_HOUR_WINDOW_SECS - FIVE_HOUR_IDLE_TOLERANCE_SECS
-                    }
-                    _ => false,
-                };
-                if is_ticking && let Some(reset_ts) = b.reset_at_unix {
-                    acc.five_hour_window_until
-                        .insert(group.to_owned(), reset_ts);
-                } else {
-                    let keep_recent =
-                        acc.five_hour_window_until
-                            .get(group)
-                            .copied()
-                            .is_some_and(|until| {
-                                until > now
-                                    && b.reset_at_unix.is_none_or(|ts| {
-                                        ts <= until.saturating_add(FIVE_HOUR_POST_START_GRACE_SECS)
-                                    })
-                            });
-                    if !keep_recent {
-                        acc.five_hour_window_until.remove(group);
-                    }
-                }
-            }
+            sync_rolling_window_until(
+                &mut acc.five_hour_window_until,
+                &buckets,
+                group,
+                &bucket_5h_id,
+                FIVE_HOUR_WINDOW_SECS,
+                FIVE_HOUR_IDLE_TOLERANCE_SECS,
+                now,
+            );
+            let bucket_weekly_id = format!("{group}-weekly");
+            sync_rolling_window_until(
+                &mut acc.weekly_window_until,
+                &buckets,
+                group,
+                &bucket_weekly_id,
+                WEEKLY_WINDOW_SECS,
+                WEEKLY_IDLE_TOLERANCE_SECS,
+                now,
+            );
         }
         // Tiers without a dedicated Argon bucket (Ultra/Free) draw Argon usage from the
         // `gemini` pool, so `argon` never appears as its own group in the loop above and
@@ -2182,6 +2431,213 @@ impl AccountStore {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RollingWindowState {
+    Active { reset_at_unix: u64 },
+    NeedsRefresh { needs_quota_precheck: bool },
+}
+
+fn eval_rolling_bucket_state(
+    bucket: &QuotaBucket,
+    tracked_until: Option<u64>,
+    window_secs: u64,
+    idle_tolerance_secs: u64,
+    now: u64,
+) -> RollingWindowState {
+    if let Some(until) = tracked_until
+        && until > now
+    {
+        return RollingWindowState::Active {
+            reset_at_unix: until,
+        };
+    }
+
+    if bucket.remaining_fraction < 1.0 {
+        return match bucket.reset_at_unix {
+            Some(reset_ts) if reset_ts > now => RollingWindowState::Active {
+                reset_at_unix: reset_ts,
+            },
+            Some(_) => RollingWindowState::NeedsRefresh {
+                needs_quota_precheck: true,
+            },
+            None => {
+                let est_until = bucket.updated_at_unix.saturating_add(window_secs);
+                if est_until > now {
+                    RollingWindowState::Active {
+                        reset_at_unix: est_until,
+                    }
+                } else {
+                    RollingWindowState::NeedsRefresh {
+                        needs_quota_precheck: true,
+                    }
+                }
+            }
+        };
+    }
+
+    match bucket.reset_at_unix {
+        Some(reset_ts) if reset_ts <= now => RollingWindowState::NeedsRefresh {
+            needs_quota_precheck: true,
+        },
+        Some(reset_ts) => {
+            let window_delta = reset_ts.saturating_sub(bucket.updated_at_unix);
+            if window_delta < window_secs - idle_tolerance_secs {
+                RollingWindowState::Active {
+                    reset_at_unix: reset_ts,
+                }
+            } else {
+                let stale = now.saturating_sub(bucket.updated_at_unix) > WINDOW_PRECHECK_STALE_SECS;
+                RollingWindowState::NeedsRefresh {
+                    needs_quota_precheck: stale,
+                }
+            }
+        }
+        None => {
+            let stale = now.saturating_sub(bucket.updated_at_unix) > WINDOW_PRECHECK_STALE_SECS;
+            RollingWindowState::NeedsRefresh {
+                needs_quota_precheck: stale,
+            }
+        }
+    }
+}
+
+fn sync_rolling_window_until(
+    tracked: &mut BTreeMap<String, u64>,
+    buckets: &[QuotaBucket],
+    group: &str,
+    bucket_id: &str,
+    window_secs: u64,
+    idle_tolerance_secs: u64,
+    now: u64,
+) {
+    let Some(b) = buckets.iter().find(|b| b.bucket_id == bucket_id) else {
+        if !buckets.is_empty() {
+            tracked.remove(group);
+        }
+        return;
+    };
+    let is_ticking = match b.reset_at_unix {
+        Some(reset_ts) if reset_ts > now => {
+            b.remaining_fraction < 1.0
+                || reset_ts.saturating_sub(now) < window_secs - idle_tolerance_secs
+        }
+        _ => false,
+    };
+    if is_ticking && let Some(reset_ts) = b.reset_at_unix {
+        tracked.insert(group.to_owned(), reset_ts);
+    } else {
+        let keep_recent = tracked.get(group).copied().is_some_and(|until| {
+            until > now
+                && b.reset_at_unix
+                    .is_none_or(|ts| ts <= until.saturating_add(WINDOW_POST_START_GRACE_SECS))
+        });
+        if !keep_recent {
+            tracked.remove(group);
+        }
+    }
+}
+
+fn note_rolling_window_activity(
+    tracked: &mut BTreeMap<String, u64>,
+    buckets: &[QuotaBucket],
+    group: &str,
+    bucket_id: &str,
+    window_secs: u64,
+    idle_tolerance_secs: u64,
+    now: u64,
+) -> bool {
+    if tracked.get(group).is_some_and(|&until| until > now) {
+        return false;
+    }
+    if let Some(b) = buckets.iter().find(|b| b.bucket_id == bucket_id) {
+        if let Some(reset_ts) = b.reset_at_unix
+            && reset_ts > now
+            && (b.remaining_fraction < 1.0
+                || reset_ts.saturating_sub(b.updated_at_unix) < window_secs - idle_tolerance_secs)
+        {
+            tracked.insert(group.to_owned(), reset_ts);
+            return true;
+        }
+        tracked.insert(group.to_owned(), now.saturating_add(window_secs));
+        return true;
+    }
+    if buckets.is_empty() {
+        tracked.insert(group.to_owned(), now.saturating_add(window_secs));
+        return true;
+    }
+    false
+}
+
+/// Identifies internal, multimodal, or orchestrator model IDs that should not be picked
+/// as general text warmup/probe fallbacks when regular chat models exist.
+fn is_auxiliary_model(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    lower.contains("orchestrator")
+        || lower.contains("image")
+        || lower.contains("worker")
+        || lower.contains("sonar")
+        || lower.contains("tiered")
+        || lower.starts_with("tab_")
+        || lower.contains("audio")
+        || lower.contains("embedding")
+}
+
+/// Ranks candidate warmup models lowest-cost first: non-auxiliary chat models,
+/// then lowest known input price, then lightweight model family / `-low` effort tier.
+fn warmup_model_rank<'a>(
+    id: &'a str,
+    pricing_overrides: &BTreeMap<String, ModelPricing>,
+) -> (bool, u64, u8, u8, &'a str) {
+    let lower = id.to_ascii_lowercase();
+    let is_aux = is_auxiliary_model(id);
+    let price_millicents = pricing_for_model(id, pricing_overrides)
+        .map_or(u64::MAX, |p| (p.input_per_mtok * 1_000.0).round() as u64);
+    let family_tier = if lower.contains("lite")
+        || lower.contains("flash")
+        || lower.contains("hydrogen")
+        || lower.contains("haiku")
+    {
+        0
+    } else if lower.contains("sonnet") || lower.contains("mini") {
+        1
+    } else {
+        2
+    };
+    let effort_tier = if lower.ends_with("-low") {
+        0
+    } else if lower.ends_with("-medium") {
+        1
+    } else if lower.ends_with("-high") {
+        3
+    } else if lower.ends_with("-xhigh") || lower.ends_with("-max") {
+        4
+    } else {
+        2
+    };
+    (is_aux, price_millicents, family_tier, effort_tier, id)
+}
+
+/// Ranks fallback probe models preferring standard `-medium` non-lite chat models.
+fn probe_fallback_model_rank<'a>(
+    id: &'a str,
+    _pricing_overrides: &BTreeMap<String, ModelPricing>,
+) -> (bool, u8, &'a str) {
+    let lower = id.to_ascii_lowercase();
+    let is_lite = lower.contains("lite");
+    let effort_tier = if lower.ends_with("-medium") {
+        0
+    } else if lower.ends_with("-low") {
+        2
+    } else if lower.ends_with("-high") {
+        3
+    } else if lower.ends_with("-xhigh") || lower.ends_with("-max") {
+        4
+    } else {
+        1
+    };
+    (is_lite, effort_tier, id)
+}
+
 /// Synchronizes per-bucket weekly cycle trackers against a fresh `retrieveUserQuotaSummary`
 /// snapshot, handling cycle rollovers, mid-week baselines, and Argon-to-Gemini pool merging.
 fn sync_weekly_usage_with_buckets(
@@ -2285,6 +2741,7 @@ mod tests {
             unsupported_models: BTreeSet::new(),
             account_tier: None,
             five_hour_window_until: BTreeMap::new(),
+            weekly_window_until: BTreeMap::new(),
             weekly_usage: BTreeMap::new(),
         }
     }
@@ -3089,7 +3546,7 @@ mod tests {
             }
         );
 
-        // Banned account -> Ineligible.
+        // Banned account -> Ineligible with reason.
         store
             .disable_account(
                 "banned@example.com",
@@ -3099,10 +3556,10 @@ mod tests {
                 now,
             )
             .unwrap();
-        assert_eq!(
+        assert!(matches!(
             store.accounts()[2].five_hour_window_state("gemini", DEFAULT_GEMINI_WARMUP_MODEL, now),
-            FiveHourWindowState::Ineligible
-        );
+            FiveHourWindowState::Ineligible { reason: Some(r) } if r.contains("BANNED")
+        ));
 
         // Weekly bucket exhausted -> Ineligible even if 5h bucket is 100%.
         store.update_quota_buckets(
@@ -3125,10 +3582,10 @@ mod tests {
             ],
             now,
         );
-        assert_eq!(
+        assert!(matches!(
             store.accounts()[3].five_hour_window_state("gemini", DEFAULT_GEMINI_WARMUP_MODEL, now),
-            FiveHourWindowState::Ineligible
-        );
+            FiveHourWindowState::Ineligible { reason: Some(r) } if r.contains("gemini-weekly")
+        ));
 
         // Starting the 5h window on idle@example.com keeps it Active across an immediate /usage check
         // even if upstream rounds remaining_fraction to 1.0.
@@ -3688,40 +4145,237 @@ mod tests {
     }
 
     #[test]
-    fn five_hour_state_ineligible_when_tier_has_no_5h_bucket() {
+    fn weekly_only_tier_tracks_active_idle_and_missing_group_windows() {
         let now = 100_000u64;
         let mut store = AccountStore::new(
             PathBuf::from("/tmp/unused.json"),
             vec![
-                dummy_account("free@example.com"),
+                dummy_account("free-active@example.com"),
+                dummy_account("free-idle@example.com"),
                 dummy_account("unprobed@example.com"),
             ],
         );
-        // Free tier: /usage reported weekly-only buckets — no rolling 5h window exists
-        // to warm up, so the account is Ineligible rather than awaiting a refresh.
+        // Weekly-only tier with an active ticking gemini-weekly bucket -> Active;
+        // missing `3p` group entirely -> Ineligible with reason.
         store.update_quota_buckets(
-            "free@example.com",
-            vec![
-                quota_bucket("gemini-weekly", 0.7, Some(now + 500_000), now),
-                quota_bucket("3p-weekly", 0.5, Some(now + 500_000), now),
-            ],
+            "free-active@example.com",
+            vec![quota_bucket("gemini-weekly", 0.7, Some(now + 500_000), now)],
             now,
         );
         assert_eq!(
             store.accounts()[0].five_hour_window_state("gemini", DEFAULT_GEMINI_WARMUP_MODEL, now),
-            FiveHourWindowState::Ineligible
+            FiveHourWindowState::Active {
+                reset_at_unix: now + 500_000
+            }
         );
-        assert_eq!(
+        assert!(matches!(
             store.accounts()[0].five_hour_window_state("3p", DEFAULT_3P_WARMUP_MODEL, now),
-            FiveHourWindowState::Ineligible
+            FiveHourWindowState::Ineligible { reason: Some(r) } if r.contains("no 3p quota bucket")
+        ));
+
+        // Weekly-only tier with an idle unstarted gemini-weekly bucket (+7d) -> NeedsRefresh,
+        // and stays Active across an immediate rounded `/usage` check once started.
+        store.update_quota_buckets(
+            "free-idle@example.com",
+            vec![quota_bucket(
+                "gemini-weekly",
+                1.0,
+                Some(now + WEEKLY_WINDOW_SECS),
+                now,
+            )],
+            now,
         );
-        // Never probed: still asks for a quota precheck before deciding.
         assert_eq!(
             store.accounts()[1].five_hour_window_state("gemini", DEFAULT_GEMINI_WARMUP_MODEL, now),
+            FiveHourWindowState::NeedsRefresh {
+                needs_quota_precheck: false
+            }
+        );
+        store.mark_five_hour_window_started("free-idle@example.com", "gemini", now);
+        assert!(
+            !store.accounts()[1]
+                .five_hour_window_until
+                .contains_key("gemini")
+        );
+        assert_eq!(
+            store.accounts()[1].weekly_window_until.get("gemini"),
+            Some(&(now + WEEKLY_WINDOW_SECS))
+        );
+        store.update_quota_buckets(
+            "free-idle@example.com",
+            vec![quota_bucket(
+                "gemini-weekly",
+                1.0,
+                Some(now + 2 + WEEKLY_WINDOW_SECS),
+                now + 2,
+            )],
+            now + 2,
+        );
+        assert_eq!(
+            store.accounts()[1].five_hour_window_state(
+                "gemini",
+                DEFAULT_GEMINI_WARMUP_MODEL,
+                now + 5
+            ),
+            FiveHourWindowState::Active {
+                reset_at_unix: now + WEEKLY_WINDOW_SECS
+            }
+        );
+        assert_eq!(
+            store.accounts()[1].five_hour_window_state(
+                "gemini",
+                DEFAULT_GEMINI_WARMUP_MODEL,
+                now + WEEKLY_WINDOW_SECS + 1
+            ),
             FiveHourWindowState::NeedsRefresh {
                 needs_quota_precheck: true
             }
         );
+
+        // Never probed: still asks for a quota precheck before deciding.
+        assert_eq!(
+            store.accounts()[2].five_hour_window_state("gemini", DEFAULT_GEMINI_WARMUP_MODEL, now),
+            FiveHourWindowState::NeedsRefresh {
+                needs_quota_precheck: true
+            }
+        );
+    }
+
+    #[test]
+    fn auto_refresh_resolves_cheapest_catalog_model_when_configured_model_is_retired() {
+        let now = 100_000u64;
+        let mut store = AccountStore::new(
+            PathBuf::from("/tmp/unused.json"),
+            vec![dummy_account("paid@example.com")],
+        );
+        let catalog = serde_json::json!({
+            "agentModelSorts": [{
+                "displayName": "Recommended",
+                "groups": [{
+                    "modelIds": [
+                        "gemini-4-neon-high",
+                        "gemini-4-carbon-low",
+                        "gemini-4-hydrogen-medium",
+                        "gemini-4-hydrogen-low",
+                        "gemini-pro-orchestrator-neon",
+                        "claude-opus-5-5-low",
+                        "claude-sonnet-5-5-low"
+                    ]
+                }]
+            }]
+        });
+        store.update_model_catalog(
+            "paid@example.com",
+            model_set(&[
+                "gemini-4-neon-high",
+                "gemini-4-carbon-low",
+                "gemini-4-hydrogen-medium",
+                "gemini-4-hydrogen-low",
+                "gemini-pro-orchestrator-neon",
+                "gemini-3.5-flash-lite",
+                "claude-opus-5-5-low",
+                "claude-sonnet-5-5-low",
+            ]),
+            Some(catalog),
+            true,
+        );
+        store.update_quota_buckets(
+            "paid@example.com",
+            vec![
+                quota_bucket("gemini-weekly", 1.0, Some(now + WEEKLY_WINDOW_SECS), now),
+                quota_bucket("gemini-5h", 1.0, Some(now + FIVE_HOUR_WINDOW_SECS), now),
+            ],
+            now,
+        );
+
+        // Even with a retired model persisted in config, auto-refresh selects the
+        // lowest-cost CLI-selectable Gemini model from `agentModelSorts`.
+        let cfg = AutoRefreshConfig {
+            enabled: true,
+            groups: vec!["gemini".to_owned()],
+            gemini_model: "gemini-3.8-flash-low".to_owned(),
+            third_party_model: "claude-sonnet-4-6".to_owned(),
+        };
+        let candidates = store.auto_refresh_candidates(&cfg, now);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].email, "paid@example.com");
+        assert_eq!(candidates[0].model, "gemini-4-hydrogen-low");
+
+        // Same for 3p when an older Claude id is retired.
+        assert_eq!(
+            store.accounts()[0]
+                .resolve_warmup_model("3p", "claude-sonnet-4-6", store.pricing_overrides())
+                .as_deref(),
+            Some("claude-sonnet-5-5-low")
+        );
+
+        // Mid-5h weekly rollover: active 5h window + expired weekly window still triggers refresh,
+        // and marking started preserves the active 5h reset.
+        store.update_quota_buckets(
+            "paid@example.com",
+            vec![
+                quota_bucket("gemini-weekly", 0.5, Some(now + 10), now),
+                quota_bucket("gemini-5h", 0.8, Some(now + 10_000), now),
+            ],
+            now,
+        );
+        assert_eq!(
+            store.accounts()[0].five_hour_window_state("gemini", "gemini-3.8-flash-low", now + 20),
+            FiveHourWindowState::NeedsRefresh {
+                needs_quota_precheck: true
+            }
+        );
+        store.mark_five_hour_window_started("paid@example.com", "gemini", now + 20);
+        assert_eq!(
+            store.accounts()[0].five_hour_window_until.get("gemini"),
+            Some(&(now + 10_000))
+        );
+        assert_eq!(
+            store.accounts()[0].weekly_window_until.get("gemini"),
+            Some(&(now + 20 + WEEKLY_WINDOW_SECS))
+        );
+    }
+
+    #[test]
+    fn select_fill_first_with_preference_keeps_eligible_pinned_account_and_falls_back() {
+        let now = 10_000u64;
+        let empty = HashSet::new();
+        let mut store = AccountStore::new(
+            PathBuf::from("/tmp/unused.json"),
+            vec![
+                dummy_account("a@example.com"),
+                dummy_account("b@example.com"),
+            ],
+        );
+
+        // Preferred eligible account beats index [0].
+        let picked = store
+            .select_fill_first_with_preference(
+                Some("gemini-4-neon-high"),
+                Some("b@example.com"),
+                &empty,
+                now,
+            )
+            .unwrap();
+        assert_eq!(picked.email, "b@example.com");
+
+        // Cooling preferred account falls back to index [0].
+        store.mark_group_cooldown(
+            "b@example.com",
+            "gemini",
+            Duration::from_secs(600),
+            "429".to_owned(),
+            now,
+        );
+        let fallback = store
+            .select_fill_first_with_preference(
+                Some("gemini-4-neon-high"),
+                Some("b@example.com"),
+                &empty,
+                now + 10,
+            )
+            .unwrap();
+        assert_eq!(fallback.email, "a@example.com");
     }
 
     #[test]

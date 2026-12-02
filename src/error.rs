@@ -102,7 +102,10 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(5)).await;
         });
 
-        let err = reqwest::Client::new()
+        let err = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
             .get(format!("http://{addr}/_proxy/accounts/test"))
             .timeout(Duration::from_millis(40))
             .send()

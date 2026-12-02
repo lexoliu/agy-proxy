@@ -90,8 +90,8 @@ impl Drop for LoopbackGuard {
 
 /// Primary probe model for paid tiers (`Pro`, `Ultra-Lite`, `Ultra`).
 pub const DEFAULT_PROBE_MODEL: &str = "gemini-4-neon-medium";
-/// Fallback probe model for tiers whose catalog excludes Neon (e.g. `Free`).
-const FALLBACK_PROBE_MODEL: &str = "gemini-3.8-flash-medium";
+/// Fallback probe model for tiers whose catalog excludes Neon (e.g. `Free`) when no catalog has been captured yet.
+pub const FALLBACK_PROBE_MODEL: &str = "gemini-4-hydrogen-medium";
 /// Antigravity CLI version observed in live `agy 1.5.16` traffic, used only before
 /// a live `antigravity/cli/...` `User-Agent` has been captured from proxied requests.
 const DEFAULT_CLI_VERSION: &str = "1.5.16";
@@ -515,10 +515,12 @@ async fn select_probe_model(
         .accounts()
         .iter()
         .find(|a| a.email.eq_ignore_ascii_case(email))
-        && !acc.supports_model(DEFAULT_PROBE_MODEL)
-        && acc.supports_model(FALLBACK_PROBE_MODEL)
     {
-        return FALLBACK_PROBE_MODEL.to_owned();
+        return acc.resolve_probe_model(
+            DEFAULT_PROBE_MODEL,
+            FALLBACK_PROBE_MODEL,
+            s.pricing_overrides(),
+        );
     }
     DEFAULT_PROBE_MODEL.to_owned()
 }
@@ -578,27 +580,28 @@ async fn probe_and_update_account_with_timeout(
     )
     .await?;
 
-    if model_override.is_none()
-        && model == DEFAULT_PROBE_MODEL
-        && first.verdict == ProbeVerdict::UpstreamError
-    {
-        let should_fallback = {
+    if model_override.is_none() && first.verdict == ProbeVerdict::UpstreamError {
+        let fallback_model = {
             let s = store.read().await;
             s.accounts()
                 .iter()
                 .find(|a| a.email.eq_ignore_ascii_case(&snap.email))
-                .is_some_and(|acc| {
-                    !acc.supports_model(DEFAULT_PROBE_MODEL)
-                        && acc.supports_model(FALLBACK_PROBE_MODEL)
+                .and_then(|acc| {
+                    let next = acc.resolve_probe_model(
+                        DEFAULT_PROBE_MODEL,
+                        FALLBACK_PROBE_MODEL,
+                        s.pricing_overrides(),
+                    );
+                    (next != model && acc.supports_model(&next)).then_some(next)
                 })
         };
-        if should_fallback {
+        if let Some(fallback) = fallback_model {
             return run_single_probe(
                 store,
                 http,
                 config,
                 &snap,
-                FALLBACK_PROBE_MODEL,
+                &fallback,
                 quick,
                 allow_disk_save,
                 subprocess_timeout,
@@ -1114,8 +1117,8 @@ async fn run_single_probe(
 }
 
 /// Sends one minimal genuine `agy -p` request pinned strictly to `email` to start its
-/// 5-hour quota window for `group`, optionally prechecking `/usage` first and refreshing
-/// `/usage` afterwards so `quota_buckets` captures the new pinned reset timestamp.
+/// 5-hour and/or weekly quota window for `group`, optionally prechecking `/usage` first
+/// and refreshing `/usage` afterwards so `quota_buckets` captures the new reset timestamps.
 #[allow(clippy::too_many_arguments)]
 pub async fn warmup_account_five_hour_window(
     store: Arc<RwLock<AccountStore>>,
@@ -1137,7 +1140,7 @@ pub async fn warmup_account_five_hour_window(
     }
 
     let now = now_unix();
-    {
+    let effective_model = {
         let s = store.read().await;
         let Some(acc) = s
             .accounts()
@@ -1154,33 +1157,90 @@ pub async fn warmup_account_five_hour_window(
                 latency_ms: started.elapsed().as_millis() as u64,
             };
         };
-        match acc.five_hour_window_state(group, model, now) {
+        let (resolved_model, state) =
+            acc.evaluate_auto_refresh_window(group, model, s.pricing_overrides(), now);
+        match state {
             FiveHourWindowState::Active { reset_at_unix } => {
                 return AccountWarmupReport {
                     email: email.to_owned(),
                     group: group.to_owned(),
-                    model: model.to_owned(),
+                    model: resolved_model,
                     verdict: WarmupVerdict::AlreadyActive,
-                    detail: "5h window is already ticking".to_owned(),
+                    detail: "quota window is already ticking".to_owned(),
                     reset_at_unix: Some(reset_at_unix),
                     latency_ms: started.elapsed().as_millis() as u64,
                 };
             }
-            FiveHourWindowState::Ineligible => {
+            FiveHourWindowState::Ineligible { reason } => {
                 return AccountWarmupReport {
                     email: email.to_owned(),
                     group: group.to_owned(),
-                    model: model.to_owned(),
+                    model: resolved_model,
                     verdict: WarmupVerdict::SkippedIneligible,
-                    detail: format!("ineligible ({})", acc.status_summary_at(now)),
+                    detail: format!(
+                        "ineligible ({})",
+                        reason.unwrap_or_else(|| acc.status_summary_at(now))
+                    ),
                     reset_at_unix: None,
                     latency_ms: started.elapsed().as_millis() as u64,
                 };
             }
-            FiveHourWindowState::NeedsRefresh { .. } => {}
+            FiveHourWindowState::NeedsRefresh { .. } => resolved_model,
+        }
+    };
+
+    let first = run_single_warmup_attempt(
+        Arc::clone(&store),
+        http.clone(),
+        config,
+        email,
+        group,
+        &effective_model,
+        allow_disk_save,
+        started,
+    )
+    .await;
+
+    if first.verdict == WarmupVerdict::UpstreamError {
+        let retry_model = {
+            let s = store.read().await;
+            s.accounts()
+                .iter()
+                .find(|a| a.email.eq_ignore_ascii_case(email))
+                .and_then(|acc| {
+                    let next = acc.resolve_warmup_model(group, model, s.pricing_overrides())?;
+                    (next != effective_model).then_some(next)
+                })
+        };
+        if let Some(next_model) = retry_model {
+            return run_single_warmup_attempt(
+                store,
+                http,
+                config,
+                email,
+                group,
+                &next_model,
+                allow_disk_save,
+                started,
+            )
+            .await;
         }
     }
 
+    first
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_single_warmup_attempt(
+    store: Arc<RwLock<AccountStore>>,
+    http: reqwest::Client,
+    config: &RuntimeConfig,
+    email: &str,
+    group: &str,
+    model: &str,
+    allow_disk_save: bool,
+    started: Instant,
+) -> AccountWarmupReport {
     let telemetry = Arc::new(Mutex::new(PinnedTelemetry::default()));
     let pinned_state = PinnedProbeState {
         store: Arc::clone(&store),
@@ -1390,24 +1450,36 @@ pub async fn warmup_account_five_hour_window(
         snapshot.commit_logged().await;
     }
 
-    // Fetch fresh `/usage` so quota_buckets immediately reflects the new pinned 5h reset timestamp.
+    // Fetch fresh `/usage` so quota_buckets immediately reflects the new reset timestamps.
     let _ = refresh_single_account_quota(Arc::clone(&store), http, config, email).await;
 
     let (reset_at_unix, snapshot) = {
         let s = store.read().await;
         let snapshot = allow_disk_save.then(|| s.snapshot_for_save());
+        let check_now = now_unix();
         let reset = s
             .accounts()
             .iter()
             .find(|a| a.email.eq_ignore_ascii_case(email))
             .and_then(|a| {
-                a.five_hour_window_until.get(group).copied().or_else(|| {
-                    let bucket_id = format!("{group}-5h");
+                let bucket_5h = format!("{group}-5h");
+                let bucket_weekly = format!("{group}-weekly");
+                [
+                    a.five_hour_window_until.get(group).copied(),
+                    a.weekly_window_until.get(group).copied(),
                     a.quota_buckets
                         .iter()
-                        .find(|b| b.bucket_id == bucket_id)
-                        .and_then(|b| b.reset_at_unix)
-                })
+                        .find(|b| b.bucket_id == bucket_5h)
+                        .and_then(|b| b.reset_at_unix),
+                    a.quota_buckets
+                        .iter()
+                        .find(|b| b.bucket_id == bucket_weekly)
+                        .and_then(|b| b.reset_at_unix),
+                ]
+                .into_iter()
+                .flatten()
+                .filter(|&ts| ts > check_now)
+                .min()
             });
         (reset, snapshot)
     };
@@ -1420,7 +1492,7 @@ pub async fn warmup_account_five_hour_window(
         group: group.to_owned(),
         model: model.to_owned(),
         verdict: WarmupVerdict::Started,
-        detail: "started 5h quota window".to_owned(),
+        detail: "started quota window".to_owned(),
         reset_at_unix,
         latency_ms: started.elapsed().as_millis() as u64,
     }
@@ -2153,6 +2225,7 @@ mod tests {
             unsupported_models: std::collections::BTreeSet::new(),
             account_tier: None,
             five_hour_window_until: BTreeMap::new(),
+            weekly_window_until: BTreeMap::new(),
             weekly_usage: BTreeMap::new(),
         };
         let store = Arc::new(RwLock::new(AccountStore::new(state_path, vec![rec])));
@@ -2175,7 +2248,7 @@ mod tests {
 
         let report = probe_and_update_account_with_timeout(
             Arc::clone(&store),
-            reqwest::Client::new(),
+            reqwest::Client::builder().no_proxy().build().unwrap(),
             &cfg,
             "slow@gmail.com",
             None,

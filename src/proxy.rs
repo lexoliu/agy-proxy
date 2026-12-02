@@ -49,6 +49,65 @@ const AUTO_REFRESH_ERROR_BACKOFF_SECS: u64 = 600;
 /// Temporary global cooldown (5 minutes, matching auth cooldowns) for an account rejected
 /// for location ineligibility once a peer account serves the request.
 const LOCATION_INELIGIBLE_COOLDOWN: Duration = Duration::from_secs(300);
+/// Maximum number of active conversation bindings kept in memory for prompt-cache affinity.
+const MAX_SESSION_AFFINITY_ENTRIES: usize = 1_024;
+/// Idle timeout (1 hour) after which a conversation's account binding expires.
+const SESSION_AFFINITY_TTL_SECS: u64 = 3_600;
+
+#[derive(Debug, Clone)]
+struct SessionAffinityEntry {
+    email: String,
+    last_seen_unix: u64,
+}
+
+/// Bounded in-memory mapping from conversation `session_key` to the account currently
+/// holding that conversation's warm prompt cache.
+#[derive(Debug, Default)]
+pub struct SessionAffinityCache {
+    entries: HashMap<u64, SessionAffinityEntry>,
+}
+
+impl SessionAffinityCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the bound account email for `session_key` if the binding has not expired at `now`.
+    pub fn get(&self, session_key: u64, now: u64) -> Option<String> {
+        self.entries
+            .get(&session_key)
+            .filter(|e| now.saturating_sub(e.last_seen_unix) <= SESSION_AFFINITY_TTL_SECS)
+            .map(|e| e.email.clone())
+    }
+
+    /// Records or refreshes `session_key -> email` at `now`, evicting expired or oldest entries when full.
+    pub fn record(&mut self, session_key: u64, email: &str, now: u64) {
+        if let Some(existing) = self.entries.get_mut(&session_key) {
+            if !existing.email.eq_ignore_ascii_case(email) {
+                existing.email = email.to_owned();
+            }
+            existing.last_seen_unix = now;
+            return;
+        }
+        if self.entries.len() >= MAX_SESSION_AFFINITY_ENTRIES {
+            self.entries
+                .retain(|_, e| now.saturating_sub(e.last_seen_unix) <= SESSION_AFFINITY_TTL_SECS);
+        }
+        if self.entries.len() >= MAX_SESSION_AFFINITY_ENTRIES
+            && let Some((&oldest_key, _)) =
+                self.entries.iter().min_by_key(|(_, e)| e.last_seen_unix)
+        {
+            self.entries.remove(&oldest_key);
+        }
+        self.entries.insert(
+            session_key,
+            SessionAffinityEntry {
+                email: email.to_owned(),
+                last_seen_unix: now,
+            },
+        );
+    }
+}
 
 /// Requested shutdown action for `agy-proxy serve`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,6 +212,7 @@ impl Drop for ActiveRequestGuard {
 pub struct AppState {
     pub store: Arc<RwLock<AccountStore>>,
     pub watermarks: Arc<RwLock<ContextWatermarkCache>>,
+    pub session_affinity: Arc<RwLock<SessionAffinityCache>>,
     pub auto_refresh_lock: Arc<Mutex<()>>,
     pub auto_refresh_backoff: Arc<RwLock<HashMap<(String, String), u64>>>,
     pub http: reqwest::Client,
@@ -260,13 +320,19 @@ async fn build_auto_refresh_status_json(state: &AppState) -> serde_json::Value {
     let mut windows = Vec::new();
     for (index, acc) in store.accounts().iter().enumerate() {
         for group in &cfg.groups {
-            if let Some(model) = cfg.model_for_group(group) {
+            if let Some(configured_model) = cfg.model_for_group(group) {
+                let (model, window) = acc.evaluate_auto_refresh_window(
+                    group,
+                    configured_model,
+                    store.pricing_overrides(),
+                    now,
+                );
                 windows.push(AutoRefreshAccountWindow {
                     index,
                     email: acc.email.clone(),
                     group: group.clone(),
-                    model: model.to_owned(),
-                    window: acc.five_hour_window_state(group, model, now),
+                    model,
+                    window,
                 });
             }
         }
@@ -431,6 +497,24 @@ async fn run_auto_refresh_sweep_locked(
         reports.push(report);
     }
     reports
+}
+
+async fn record_session_affinity(state: &AppState, inspection: &RequestInspection, email: &str) {
+    if !inspection.is_generation {
+        return;
+    }
+    let Some(key) = inspection
+        .context_profile
+        .as_ref()
+        .and_then(|p| p.session_key)
+    else {
+        return;
+    };
+    state
+        .session_affinity
+        .write()
+        .await
+        .record(key, email, now_unix());
 }
 
 async fn trigger_auto_refresh_after_real_request(
@@ -1119,6 +1203,22 @@ async fn execute_passthrough_loop(
 
     loop {
         let now = now_unix();
+        let preferred_account = if ctx.inspection.is_generation
+            && ctx
+                .inspection
+                .context_profile
+                .as_ref()
+                .is_some_and(|p| p.contents_turns >= 2)
+            && let Some(key) = ctx
+                .inspection
+                .context_profile
+                .as_ref()
+                .and_then(|p| p.session_key)
+        {
+            ctx.state.session_affinity.read().await.get(key, now)
+        } else {
+            None
+        };
         let (selected, routing_model) = {
             let mut store = ctx.state.store.write().await;
             let active = store.active_model().map(str::to_owned);
@@ -1156,7 +1256,12 @@ async fn execute_passthrough_loop(
                     now,
                 )
             } else {
-                store.select_fill_first(routing_model.as_deref(), &effective_excluded, now)
+                store.select_fill_first_with_preference(
+                    routing_model.as_deref(),
+                    preferred_account.as_deref(),
+                    &effective_excluded,
+                    now,
+                )
             };
             (selected, routing_model)
         };
@@ -1470,6 +1575,7 @@ async fn execute_passthrough_loop(
                     .await;
                     ctx.last_location_response = None;
                     if ctx.inspection.is_generation {
+                        record_session_affinity(&ctx.state, &ctx.inspection, &snap.email).await;
                         trigger_auto_refresh_after_real_request(
                             &ctx.state,
                             &snap.email,
@@ -1834,6 +1940,7 @@ async fn execute_passthrough_loop(
                             )
                             .await;
                         }
+                        record_session_affinity(&ctx.state, &ctx.inspection, &snap.email).await;
                         trigger_auto_refresh_after_real_request(
                             &ctx.state,
                             &snap.email,
@@ -2867,9 +2974,10 @@ mod tests {
         let state = AppState {
             store: Arc::clone(&store),
             watermarks: Arc::new(RwLock::new(ContextWatermarkCache::default())),
+            session_affinity: Arc::new(RwLock::new(SessionAffinityCache::new())),
             auto_refresh_lock: Arc::new(Mutex::new(())),
             auto_refresh_backoff: Arc::new(RwLock::new(HashMap::new())),
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
             config: RuntimeConfig {
                 upstream_base: "http://127.0.0.1:1".to_owned(),
                 oauth_token_url: "http://127.0.0.1:1/token".to_owned(),
@@ -2929,5 +3037,35 @@ mod tests {
         drop(_write_guard);
         server.abort();
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
+    fn session_affinity_cache_respects_ttl_updates_and_eviction() {
+        let mut cache = SessionAffinityCache::new();
+        cache.record(101, "a@example.com", 1_000);
+        assert_eq!(cache.get(101, 1_500).as_deref(), Some("a@example.com"));
+        // Expired past TTL returns None.
+        assert_eq!(cache.get(101, 1_000 + SESSION_AFFINITY_TTL_SECS + 1), None);
+        // Failover re-pins to new account and refreshes timestamp.
+        cache.record(101, "b@example.com", 5_000);
+        assert_eq!(cache.get(101, 5_100).as_deref(), Some("b@example.com"));
+
+        // Capacity eviction drops oldest entry.
+        for i in 0..MAX_SESSION_AFFINITY_ENTRIES {
+            cache.record(10_000 + i as u64, "pool@example.com", 6_000 + i as u64);
+        }
+        assert_eq!(
+            cache.get(101, 6_000 + MAX_SESSION_AFFINITY_ENTRIES as u64),
+            None
+        );
+        assert_eq!(
+            cache
+                .get(
+                    10_000 + (MAX_SESSION_AFFINITY_ENTRIES as u64) - 1,
+                    6_000 + MAX_SESSION_AFFINITY_ENTRIES as u64
+                )
+                .as_deref(),
+            Some("pool@example.com")
+        );
     }
 }
