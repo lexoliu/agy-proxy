@@ -121,6 +121,7 @@ pub async fn login_interactive(
         unsupported_models: std::collections::BTreeSet::new(),
         account_tier: None,
         five_hour_window_until: BTreeMap::new(),
+        weekly_window_until: BTreeMap::new(),
         weekly_usage: BTreeMap::new(),
     })
 }

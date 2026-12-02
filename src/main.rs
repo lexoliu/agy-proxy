@@ -26,8 +26,8 @@ use agy_proxy::probe::{
     refresh_all_quotas,
 };
 use agy_proxy::proxy::{
-    AppState, ControlHandles, ShutdownMode, build_router, run_auto_refresh_sweep,
-    run_recovery_verifier_once,
+    AppState, ControlHandles, SessionAffinityCache, ShutdownMode, build_router,
+    run_auto_refresh_sweep, run_recovery_verifier_once,
 };
 use agy_proxy::store::{
     AccountStore, AutoRefreshConfig, DisableKind, FiveHourWindowState, QuotaBucket, TokenCounters,
@@ -124,6 +124,7 @@ async fn run() -> Result<(), ProxyError> {
             let app_state = AppState {
                 store: Arc::new(RwLock::new(store)),
                 watermarks: Arc::new(RwLock::new(ContextWatermarkCache::new())),
+                session_affinity: Arc::new(RwLock::new(SessionAffinityCache::new())),
                 auto_refresh_lock: Arc::new(Mutex::new(())),
                 auto_refresh_backoff: Arc::new(RwLock::new(HashMap::new())),
                 http,
@@ -646,6 +647,7 @@ async fn run() -> Result<(), ProxyError> {
                         let state = AppState {
                             store: Arc::new(RwLock::new(store)),
                             watermarks: Arc::new(RwLock::new(ContextWatermarkCache::new())),
+                            session_affinity: Arc::new(RwLock::new(SessionAffinityCache::new())),
                             auto_refresh_lock: Arc::new(Mutex::new(())),
                             auto_refresh_backoff: Arc::new(RwLock::new(HashMap::new())),
                             http: http.clone(),
@@ -688,13 +690,19 @@ fn build_local_auto_refresh_windows(
     let mut windows = Vec::new();
     for (index, acc) in store.accounts().iter().enumerate() {
         for group in &cfg.groups {
-            if let Some(model) = cfg.model_for_group(group) {
+            if let Some(configured_model) = cfg.model_for_group(group) {
+                let (model, window) = acc.evaluate_auto_refresh_window(
+                    group,
+                    configured_model,
+                    store.pricing_overrides(),
+                    now,
+                );
                 windows.push(AutoRefreshWindowItem {
                     index,
                     email: acc.email.clone(),
                     group: group.clone(),
-                    model: model.to_owned(),
-                    window: acc.five_hour_window_state(group, model, now),
+                    model,
+                    window,
                 });
             }
         }
@@ -750,7 +758,7 @@ fn format_auto_refresh_summary(cfg: &AutoRefreshConfig) -> String {
     };
     let groups = cfg.groups.join(",");
     format!(
-        "auto-refresh 5h: {state} · groups={groups} · gemini={} · 3p={}",
+        "auto-refresh: {state} · groups={groups} · gemini={} · 3p={}",
         cfg.gemini_model, cfg.third_party_model
     )
 }
@@ -767,19 +775,22 @@ fn print_auto_refresh_status(cfg: &AutoRefreshConfig, windows: &[AutoRefreshWind
         return;
     }
     for w in windows {
-        let state_str = match w.window {
-            FiveHourWindowState::Active { reset_at_unix } if reset_at_unix > now => s.paint(
+        let state_str = match &w.window {
+            FiveHourWindowState::Active { reset_at_unix } if *reset_at_unix > now => s.paint(
                 "32",
                 &format!(
                     "ACTIVE (resets in {})",
-                    format_duration_compact(reset_at_unix - now)
+                    format_duration_compact(*reset_at_unix - now)
                 ),
             ),
             FiveHourWindowState::Active { .. } => s.paint("33", "RESET_PASSED"),
             FiveHourWindowState::NeedsRefresh { .. } => {
                 s.paint("36", "IDLE (will refresh on next request)")
             }
-            FiveHourWindowState::Ineligible => s.dim("INELIGIBLE"),
+            FiveHourWindowState::Ineligible { reason: Some(r) } => {
+                s.dim(&format!("INELIGIBLE ({r})"))
+            }
+            FiveHourWindowState::Ineligible { reason: None } => s.dim("INELIGIBLE"),
         };
         println!(
             "  [{}] {}  group={}  model={}  {state_str}",
@@ -790,7 +801,7 @@ fn print_auto_refresh_status(cfg: &AutoRefreshConfig, windows: &[AutoRefreshWind
 
 fn print_warmup_reports(reports: &[AccountWarmupReport], now: u64) {
     if reports.is_empty() {
-        println!("No idle eligible accounts needed a 5h refresh.");
+        println!("No idle eligible accounts needed a quota refresh.");
         return;
     }
     for r in reports {
@@ -1918,7 +1929,7 @@ mod tests {
     /// timeout is `Err(Http)` and a live non-2xx answer is `Err(InvalidHttp)`.
     #[tokio::test]
     async fn send_live_control_json_distinguishes_offline_timeout_and_http_errors() {
-        let http = reqwest::Client::new();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
 
         // Hung live proxy: accepts the connection then stalls past the timeout.
         let stall_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

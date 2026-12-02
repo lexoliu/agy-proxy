@@ -236,7 +236,7 @@ pub enum Command {
         /// Account email, label, or 0-based index.
         target: String,
 
-        /// Model to probe with (defaults to `gemini-4-neon-medium`, or `gemini-3.8-flash-medium` on tiers without Neon).
+        /// Model to probe with (defaults to `gemini-4-neon-medium`, falling back to `gemini-4-hydrogen-medium` or another supported catalog model on tiers without Neon).
         #[arg(long)]
         model: Option<String>,
 
@@ -249,7 +249,7 @@ pub enum Command {
         proxy_url: String,
     },
 
-    /// Configure or manually trigger automatic 5-hour quota window refresh for idle accounts.
+    /// Configure or manually trigger automatic 5-hour and weekly quota window refresh for idle accounts.
     AutoRefresh {
         #[command(subcommand)]
         action: AutoRefreshAction,

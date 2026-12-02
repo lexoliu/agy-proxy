@@ -57,8 +57,16 @@ fn make_account(email: &str, token: &str, project_id: &str) -> AccountRecord {
         unsupported_models: std::collections::BTreeSet::new(),
         account_tier: None,
         five_hour_window_until: BTreeMap::new(),
+        weekly_window_until: BTreeMap::new(),
         weekly_usage: BTreeMap::new(),
     }
+}
+
+fn loopback_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("loopback reqwest client")
 }
 
 fn test_app_state(
@@ -70,9 +78,10 @@ fn test_app_state(
     AppState {
         store,
         watermarks: Arc::new(RwLock::new(ContextWatermarkCache::new())),
+        session_affinity: Arc::new(RwLock::new(agy_proxy::proxy::SessionAffinityCache::new())),
         auto_refresh_lock: Arc::new(Mutex::new(())),
         auto_refresh_backoff: Arc::new(RwLock::new(std::collections::HashMap::new())),
-        http: reqwest::Client::new(),
+        http: loopback_client(),
         config: RuntimeConfig {
             upstream_base,
             oauth_token_url: agy_proxy::config::GOOGLE_TOKEN_URL.to_owned(),
@@ -278,7 +287,7 @@ async fn fill_first_replays_raw_body_across_429_and_disables_whole_account_on_co
     .await;
 
     let raw_req = large_history_body("proj-a");
-    let client = reqwest::Client::new();
+    let client = loopback_client();
     let resp = client
         .post(format!(
             "{proxy_url}/v1internal:streamGenerateContent?alt=sse"
@@ -411,7 +420,7 @@ async fn bait_429_retries_same_account_and_avoids_switching() {
     }))
     .unwrap();
 
-    let resp = reqwest::Client::new()
+    let resp = loopback_client()
         .post(format!(
             "{proxy_url}/v1internal:streamGenerateContent?alt=sse"
         ))
@@ -478,7 +487,7 @@ async fn tos_banned_403_disables_whole_account_and_fails_over() {
     }))
     .unwrap();
 
-    let resp = reqwest::Client::new()
+    let resp = loopback_client()
         .post(format!(
             "{proxy_url}/v1internal:streamGenerateContent?alt=sse"
         ))
@@ -558,7 +567,7 @@ async fn records_passive_usage_and_cools_quota_until_reset() {
     )
     .await;
 
-    let client = reqwest::Client::new();
+    let client = loopback_client();
     // 1. Passive quota summary capture on Account A.
     let q_resp = client
         .post(format!("{proxy_url}/v1internal:retrieveUserQuotaSummary"))
@@ -671,7 +680,7 @@ async fn returns_error_when_all_accounts_drop_context() {
     )
     .await;
 
-    let client = reqwest::Client::new();
+    let client = loopback_client();
     let resp = client
         .post(format!(
             "{proxy_url}/v1internal:streamGenerateContent?alt=sse"
@@ -762,7 +771,7 @@ async fn usage_routes_to_active_model_fill_first_account() {
     )
     .await;
 
-    let client = reqwest::Client::new();
+    let client = loopback_client();
     // 1. Active Gemini chat hits 429 on Account A and succeeds on Account B.
     let g_resp = client
         .post(format!(
@@ -938,7 +947,7 @@ async fn catches_mid_session_context_regression_above_static_floor() {
     )
     .await;
 
-    let client = reqwest::Client::new();
+    let client = loopback_client();
     let turn1 = serde_json::to_vec(&json!({
         "project": "proj-a",
         "model": "gemini-4-carbon-high",
@@ -1067,7 +1076,7 @@ async fn graceful_shutdown_drains_inflight_sse_and_stops_new_accepts() {
             .unwrap();
     });
 
-    let client = reqwest::Client::new();
+    let client = loopback_client();
     let inflight_fut = tokio::spawn(async move {
         let resp = client
             .post(format!(
@@ -1088,7 +1097,7 @@ async fn graceful_shutdown_drains_inflight_sse_and_stops_new_accepts() {
 
     // New connections must no longer be accepted once shutdown starts.
     tokio::time::sleep(Duration::from_millis(20)).await;
-    let new_conn = reqwest::Client::new()
+    let new_conn = loopback_client()
         .get(format!("http://{proxy_addr}/_proxy/status"))
         .timeout(Duration::from_millis(500))
         .send()
@@ -1128,7 +1137,7 @@ payload = json.dumps({
     "request": {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
 }).encode()
 req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json", "User-Agent": "mock-agy/1.0"})
-with urllib.request.urlopen(req, timeout=10) as r:
+with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=10) as r:
     raw = r.read().decode()
 text = ""
 for line in raw.splitlines():
@@ -1373,7 +1382,7 @@ async fn refresh_endpoint_queries_upstream_directly_with_cli_fingerprint_and_upd
         let _ = axum::serve(listener, build_router(state)).await;
     });
 
-    let client = reqwest::Client::new();
+    let client = loopback_client();
     let resp = client
         .post(format!("http://{addr}/_proxy/accounts/refresh"))
         .send()
@@ -1475,7 +1484,7 @@ async fn live_upsert_promote_and_remove_persist_across_refresh() {
         let _ = axum::serve(listener, build_router(state)).await;
     });
 
-    let client = reqwest::Client::new();
+    let client = loopback_client();
     let new_account = make_account("new@gmail.com", "tok-new", "proj-new");
     let upsert_resp = client
         .post(format!("http://{addr}/_proxy/accounts/upsert"))
@@ -1603,7 +1612,7 @@ async fn refresh_marks_ineligible_account_needs_verification_and_clears_once_ver
         let _ = axum::serve(listener, build_router(state)).await;
     });
 
-    let client = reqwest::Client::new();
+    let client = loopback_client();
     // 1. Before browser verification: silent warning list stays clean, account marked NEEDS_VERIFICATION with URL.
     let resp1: Value = client
         .post(format!("http://{addr}/_proxy/accounts/refresh"))
@@ -1724,7 +1733,7 @@ async fn network_outage_holds_sse_with_keepalive_and_recovers_without_cooling_ac
         let _ = axum::serve(listener, app).await;
     });
 
-    let client = reqwest::Client::new();
+    let client = loopback_client();
     let sse_fut = client
         .post(format!(
             "{proxy_url}/v1internal:streamGenerateContent?alt=sse"
@@ -1807,7 +1816,7 @@ async fn enable_endpoint_clears_quota_cooldown_by_default() {
 
     let (proxy_url, store, proxy_handle) =
         start_proxy(up_url, vec![acc_a, acc_b], tmp.clone()).await;
-    let client = reqwest::Client::new();
+    let client = loopback_client();
 
     // Default POST /enable clears quota cooldowns so Account A becomes READY.
     let en = client
@@ -1848,7 +1857,7 @@ if prompt == "/usage":
         data=b"{}",
         headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=10) as r:
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=10) as r:
         r.read()
     print("usage ok")
 else:
@@ -1867,7 +1876,7 @@ else:
         data=payload,
         headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=10) as r:
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=10) as r:
         r.read()
     print("OK")
 "#,
@@ -1898,14 +1907,14 @@ else:
                             {
                                 "displayName": "Gemini Models",
                                 "buckets": [
-                                    {"bucketId": "gemini-weekly", "remainingFraction": 1.0, "resetTime": "2099-01-07T00:00:00Z"},
+                                    {"bucketId": "gemini-weekly", "remainingFraction": gemini_frac, "resetTime": "2099-01-07T00:00:00Z"},
                                     {"bucketId": "gemini-5h", "remainingFraction": gemini_frac, "resetTime": "2099-01-01T05:00:00Z"}
                                 ]
                             },
                             {
                                 "displayName": "Claude and GPT models",
                                 "buckets": [
-                                    {"bucketId": "3p-weekly", "remainingFraction": 1.0, "resetTime": "2099-01-07T00:00:00Z"},
+                                    {"bucketId": "3p-weekly", "remainingFraction": tp_frac, "resetTime": "2099-01-07T00:00:00Z"},
                                     {"bucketId": "3p-5h", "remainingFraction": tp_frac, "resetTime": "2099-01-01T05:00:00Z"}
                                 ]
                             }
@@ -2029,7 +2038,7 @@ else:
         let _ = axum::serve(listener, build_router(state)).await;
     });
 
-    let client = reqwest::Client::new();
+    let client = loopback_client();
     let gen_body = serde_json::to_vec(&json!({
         "project": "proj-a",
         "model": "gemini-4-neon-high",
@@ -2207,7 +2216,7 @@ async fn model_not_found_404_marks_unsupported_and_fails_over() {
     )
     .await;
 
-    let client = reqwest::Client::new();
+    let client = loopback_client();
     let resp = client
         .post(format!("{proxy_url}/v1internal:generateContent"))
         .json(&json!({
@@ -2278,7 +2287,7 @@ async fn advertised_model_list_routes_away_unsupported_account() {
     )
     .await;
 
-    let client = reqwest::Client::new();
+    let client = loopback_client();
     // Seed account a's advertised list (fill-first picks the first eligible account).
     let resp = client
         .post(format!("{proxy_url}/v1internal:fetchAvailableModels"))
@@ -2354,7 +2363,7 @@ async fn model_unsupported_on_every_account_returns_404() {
     )
     .await;
 
-    let client = reqwest::Client::new();
+    let client = loopback_client();
     // Seed account a's advertised list: it provably lacks the requested model.
     let resp = client
         .post(format!("{proxy_url}/v1internal:fetchAvailableModels"))
@@ -2472,7 +2481,7 @@ async fn fetch_available_models_synthesizes_union_catalog_across_tiers() {
         .await
         .note_active_model("gemini-pro-orchestrator-g1-pro", true);
 
-    let client = reqwest::Client::new();
+    let client = loopback_client();
     let send_catalog_req = |client: &reqwest::Client| {
         client
             .post(format!("{proxy_url}/v1internal:fetchAvailableModels"))
@@ -2569,7 +2578,7 @@ async fn non_generation_404_is_returned_without_blacklisting_model() {
 
     // A 404 on an unrelated endpoint carrying "model" in the JSON body is relayed
     // as-is and must NOT mark `gemini-4-neon-high` unsupported on account A.
-    let resp = reqwest::Client::new()
+    let resp = loopback_client()
         .post(format!("{proxy_url}/v1internal:someOtherRpc"))
         .json(&json!({"model": "gemini-4-neon-high"}))
         .send()
@@ -2630,7 +2639,7 @@ async fn group_quota_429_fails_over_immediately_without_same_account_retry() {
     )
     .await;
 
-    let resp = reqwest::Client::new()
+    let resp = loopback_client()
         .post(format!(
             "{proxy_url}/v1internal:streamGenerateContent?alt=sse"
         ))
@@ -2705,7 +2714,7 @@ async fn in_band_sse_group_quota_cools_group_not_single_model() {
     .await;
 
     // `gemini-4-argon-high` draws from the `argon` quota group on this tier.
-    let resp = reqwest::Client::new()
+    let resp = loopback_client()
         .post(format!(
             "{proxy_url}/v1internal:streamGenerateContent?alt=sse"
         ))
@@ -2801,7 +2810,7 @@ async fn token_refresh_survives_unwritable_state_path_without_cooling_account() 
         let _ = axum::serve(listener, build_router(app_state)).await;
     });
 
-    let resp = reqwest::Client::new()
+    let resp = loopback_client()
         .post(format!("http://{addr}/v1internal:loadCodeAssist"))
         .header("content-type", "application/json")
         .body("{}")
@@ -2880,7 +2889,7 @@ async fn guarded_sse_without_usage_metadata_relays_cleanly_while_phrase_still_fa
     .await;
 
     let raw_req = large_history_body("proj-a");
-    let client = reqwest::Client::new();
+    let client = loopback_client();
 
     let r1 = client
         .post(format!(
@@ -2946,7 +2955,7 @@ payload = json.dumps({
 }).encode()
 req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json", "User-Agent": "mock-agy/1.0"})
 try:
-    with urllib.request.urlopen(req, timeout=10) as r:
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=10) as r:
         raw = r.read().decode()
 except urllib.error.HTTPError as e:
     sys.stderr.write(e.read().decode())
@@ -3041,7 +3050,7 @@ print(json.dumps({"result": text}))
         let _ = axum::serve(listener, build_router(state)).await;
     });
 
-    let client = reqwest::Client::new();
+    let client = loopback_client();
 
     // Paid account probes with `gemini-4-neon-medium` by default.
     let r_paid: Value = client
@@ -3086,7 +3095,7 @@ print(json.dumps({"result": text}))
         .await
         .unwrap();
     assert_eq!(r_uncat["healthy"], true);
-    assert_eq!(r_uncat["model"], "gemini-3.8-flash-medium");
+    assert_eq!(r_uncat["model"], agy_proxy::probe::FALLBACK_PROBE_MODEL);
 
     proxy_handle.abort();
     up_handle.abort();
@@ -3141,7 +3150,7 @@ async fn post_header_body_drop_respects_non_sse_retry_cap_instead_of_looping() {
 
     let resp = tokio::time::timeout(
         Duration::from_secs(2),
-        reqwest::Client::new()
+        loopback_client()
             .post(format!("http://{addr}/v1internal:loadCodeAssist"))
             .header("content-type", "application/json")
             .body("{}")
@@ -3212,7 +3221,7 @@ async fn refresh_reuses_captured_cli_user_agent_and_ignores_ide_user_agent() {
         let _ = axum::serve(listener, build_router(state)).await;
     });
 
-    let client = reqwest::Client::new();
+    let client = loopback_client();
     // An IDE User-Agent must not be recorded as the CLI fingerprint.
     let ide_resp = client
         .post(format!("http://{addr}/v1internal:loadCodeAssist"))
@@ -3378,7 +3387,7 @@ async fn refresh_handles_403_validation_required_403_banned_and_401_token_retry(
         let _ = axum::serve(listener, build_router(state)).await;
     });
 
-    let client = reqwest::Client::new();
+    let client = loopback_client();
     let resp1: Value = client
         .post(format!("http://{addr}/_proxy/accounts/refresh"))
         .send()
@@ -3488,7 +3497,7 @@ async fn watermark_regression_consensus_across_two_accounts_resets_watermark_wit
     )
     .await;
 
-    let client = reqwest::Client::new();
+    let client = loopback_client();
     let turn1 = serde_json::to_vec(&json!({
         "project": "proj-a",
         "model": "gemini-4-neon-high",
@@ -3615,7 +3624,7 @@ async fn uncorroborated_watermark_regression_on_single_account_leaves_account_en
     )
     .await;
 
-    let client = reqwest::Client::new();
+    let client = loopback_client();
     let turn1 = serde_json::to_vec(&json!({
         "project": "proj-only",
         "model": "gemini-4-neon-high",
@@ -3746,7 +3755,7 @@ async fn oauth_refresh_transport_error_fails_over_to_account_with_unexpired_cach
         let _ = axum::serve(listener, build_router(state)).await;
     });
 
-    let client = reqwest::Client::new();
+    let client = loopback_client();
 
     // 1. Non-model `loadCodeAssist` picks [0] (expired), fails OAuth transport, and
     //    fails over immediately to [2] (`tok-c`) instead of returning 503.
@@ -3867,7 +3876,7 @@ async fn oauth_refresh_transport_error_with_no_usable_cached_token_returns_bound
 
     let resp = tokio::time::timeout(
         Duration::from_secs(3),
-        reqwest::Client::new()
+        loopback_client()
             .post(format!("http://{addr}/v1internal:loadCodeAssist"))
             .header("content-type", "application/json")
             .body("{}")
@@ -3947,7 +3956,7 @@ async fn proactive_oauth_refresh_transport_error_reuses_still_unexpired_token() 
         let _ = axum::serve(listener, build_router(state)).await;
     });
 
-    let resp = reqwest::Client::new()
+    let resp = loopback_client()
         .post(format!("http://{addr}/v1internal:loadCodeAssist"))
         .header("content-type", "application/json")
         .body("{}")
@@ -4036,7 +4045,7 @@ async fn status_endpoint_reports_weekly_api_usd_and_token_breakdown() {
         let _ = axum::serve(listener, build_router(state)).await;
     });
 
-    let client = reqwest::Client::new();
+    let client = loopback_client();
 
     // 1. Observe initial 100% weekly quota.
     let r0 = client
@@ -4171,7 +4180,7 @@ async fn location_ineligible_403_fails_over_cools_temporarily_and_clears_on_refr
     let acc_pro = make_account("pro@gmail.com", "tok-pro", "aicode-consumers");
     let (proxy_url, store, proxy_handle) =
         start_proxy(up_url, vec![acc_free, acc_pro], tmp.clone()).await;
-    let client = reqwest::Client::new();
+    let client = loopback_client();
 
     // 1. First request hits `free@gmail.com`, gets 403 location-ineligible, and fails over to `pro@gmail.com`.
     let r1 = client
@@ -4306,7 +4315,7 @@ async fn location_ineligible_403_on_all_accounts_returns_403_without_locking_poo
     let acc_b = make_account("b@gmail.com", "tok-b", "aicode-consumers");
     let (proxy_url, store, proxy_handle) =
         start_proxy(up_url, vec![acc_a, acc_b], tmp.clone()).await;
-    let client = reqwest::Client::new();
+    let client = loopback_client();
 
     let r1 = client
         .post(format!("{proxy_url}/v1internal:generateContent"))
@@ -4385,7 +4394,7 @@ async fn load_code_assist_location_ineligible_fails_over_without_verification_di
     let acc_pro = make_account("pro@gmail.com", "tok-pro", "aicode-consumers");
     let (proxy_url, store, proxy_handle) =
         start_proxy(up_url, vec![acc_free, acc_pro], tmp.clone()).await;
-    let client = reqwest::Client::new();
+    let client = loopback_client();
 
     let resp = client
         .post(format!("{proxy_url}/v1internal:loadCodeAssist"))
@@ -4477,7 +4486,7 @@ async fn exhausted_usage_in_mixed_tier_pool_shows_ultra_and_hops_from_pro() {
 
     let (proxy_url, store, proxy_handle) =
         start_proxy(up_url, vec![pro, ultra, free], tmp.clone()).await;
-    let client = reqwest::Client::new();
+    let client = loopback_client();
 
     // Seed active_model = gemini-4-neon-high; Ultra is already known cooled, while Pro
     // has not yet been marked cooled (so `/usage` hits Pro first and discovers 0%).
@@ -4561,6 +4570,526 @@ async fn exhausted_usage_in_mixed_tier_pool_shows_ultra_and_hops_from_pro() {
     assert_eq!(sonnet_resp.status(), StatusCode::OK);
     let sonnet_body = sonnet_resp.text().await.unwrap();
     assert!(sonnet_body.contains("SONNET_OK"));
+
+    proxy_handle.abort();
+    up_handle.abort();
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[tokio::test]
+async fn auto_refresh_resolves_retired_model_dynamically_and_warms_weekly_only_accounts() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "agy_proxy_auto_refresh_weekly_{}.json",
+        uuid::Uuid::new_v4()
+    ));
+    let mock_agy = std::env::temp_dir().join(format!(
+        "agy_mock_weekly_warmup_{}.py",
+        uuid::Uuid::new_v4()
+    ));
+    // Mock `agy` calls fetchAvailableModels first (like real CLI) and rejects retired
+    // `gemini-3.8-flash-low` with HTTP 404, succeeding on `gemini-4-hydrogen-low`.
+    std::fs::write(
+        &mock_agy,
+        r#"#!/usr/bin/env python3
+import json, os, sys, urllib.error, urllib.request
+args = sys.argv[1:]
+base = os.environ["CLOUD_CODE_URL"].rstrip("/")
+model = args[args.index("--model") + 1]
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+cat_req = urllib.request.Request(
+    base + "/v1internal:fetchAvailableModels",
+    data=b'{"project":"proj-ignored"}',
+    headers={
+        "Content-Type": "application/json",
+        "User-Agent": "antigravity/cli/1.5.16 (aidev_client; os_type=darwin; arch=arm64; cl=1028571191; auth_method=consumer)",
+    },
+)
+with opener.open(cat_req, timeout=10) as r:
+    r.read()
+gen_payload = json.dumps({
+    "project": "proj-ignored",
+    "model": model,
+    "request": {
+        "contents": [{"role": "user", "parts": [{"text": "Reply with OK."}]}]
+    },
+}).encode()
+gen_req = urllib.request.Request(
+    base + "/v1internal:streamGenerateContent?alt=sse",
+    data=gen_payload,
+    headers={"Content-Type": "application/json"},
+)
+try:
+    with opener.open(gen_req, timeout=10) as r:
+        r.read()
+    print("OK")
+except urllib.error.HTTPError as e:
+    sys.stderr.write(f"HTTP {e.code}\n")
+    sys.exit(1)
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let warmed_calls = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let warmed_cb = Arc::clone(&warmed_calls);
+    let now = agy_proxy::store::now_unix();
+    let (upstream_url, _log, up_handle) = start_mock_upstream(move |call| {
+        let warmed = Arc::clone(&warmed_cb);
+        async move {
+            let auth = call.auth.clone().unwrap_or_default();
+            if call.path_and_query.contains("loadCodeAssist") {
+                return Response::new(Body::from(
+                    r#"{"cloudaicompanionProject":"proj-ok","currentTier":{"id":"free-tier"}}"#,
+                ));
+            }
+            if call.path_and_query.contains("fetchAvailableModels") {
+                return Response::new(Body::from(
+                    json!({
+                        "agentModelSorts": [{
+                            "displayName": "Recommended",
+                            "groups": [{
+                                "modelIds": ["gemini-4-neon-high", "gemini-4-hydrogen-low"]
+                            }]
+                        }],
+                        "models": {
+                            "gemini-4-neon-high": {"displayName": "Gemini 4 Neon (High)"},
+                            "gemini-4-hydrogen-low": {"displayName": "Gemini 4 Hydrogen (Low)"}
+                        }
+                    })
+                    .to_string(),
+                ));
+            }
+            if call.path_and_query.contains("retrieveUserQuotaSummary") {
+                let list = warmed.lock().await;
+                let was_warmed = list.iter().any(|(a, _)| a == &auth);
+                let frac = if was_warmed { 0.99 } else { 1.0 };
+                if auth == "Bearer tok-free" {
+                    return Response::new(Body::from(
+                        json!({
+                            "groups": [{
+                                "displayName": "Gemini Models",
+                                "buckets": [
+                                    {"bucketId": "gemini-weekly", "remainingFraction": frac, "resetTime": "2099-01-07T00:00:00Z"}
+                                ]
+                            }]
+                        })
+                        .to_string(),
+                    ));
+                }
+                return Response::new(Body::from(
+                    json!({
+                        "groups": [{
+                            "displayName": "Gemini Models",
+                            "buckets": [
+                                {"bucketId": "gemini-weekly", "remainingFraction": frac, "resetTime": "2099-01-07T00:00:00Z"},
+                                {"bucketId": "gemini-5h", "remainingFraction": frac, "resetTime": "2099-01-01T05:00:00Z"}
+                            ]
+                        }]
+                    })
+                    .to_string(),
+                ));
+            }
+            if call.path_and_query.contains("streamGenerateContent") {
+                let parsed: Value = serde_json::from_slice(&call.body).unwrap_or(Value::Null);
+                let model = parsed
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                if model == "gemini-3.8-flash-low" {
+                    let mut resp = Response::new(Body::from(
+                        r#"{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}"#,
+                    ));
+                    *resp.status_mut() = StatusCode::NOT_FOUND;
+                    return resp;
+                }
+                if auth != "Bearer tok-active" {
+                    warmed.lock().await.push((auth, model));
+                }
+                return make_sse_response(&[json!({
+                    "response": {
+                        "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "OK"}]}}],
+                        "usageMetadata": {"promptTokenCount": 40, "candidatesTokenCount": 2, "totalTokenCount": 42}
+                    }
+                })]);
+            }
+            Response::new(Body::from("{}"))
+        }
+    })
+    .await;
+
+    let mut active = make_account("active@gmail.com", "tok-active", "proj-a");
+    active.available_models = Some(
+        ["gemini-4-neon-high", "gemini-4-hydrogen-low"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+    );
+    let mut pro_idle = make_account("pro-idle@gmail.com", "tok-pro", "proj-pro");
+    pro_idle.available_models = Some(
+        ["gemini-4-neon-high", "gemini-4-hydrogen-low"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+    );
+    pro_idle.catalog_response = Some(json!({
+        "agentModelSorts": [{
+            "displayName": "Recommended",
+            "groups": [{
+                "modelIds": ["gemini-4-neon-high", "gemini-4-hydrogen-low"]
+            }]
+        }]
+    }));
+    // Free tier: weekly-only bucket, no captured catalog yet.
+    let free_idle = make_account("free-idle@gmail.com", "tok-free", "proj-free");
+    let banned = make_account("banned@gmail.com", "tok-ban", "proj-ban");
+
+    let mut store_init = AccountStore::new(tmp.clone(), vec![active, pro_idle, free_idle, banned]);
+    store_init
+        .update_auto_refresh(
+            Some(true),
+            Some(vec!["gemini".to_owned()]),
+            Some("gemini-3.8-flash-low".to_owned()),
+            None,
+        )
+        .unwrap();
+    store_init.update_quota_buckets(
+        "active@gmail.com",
+        vec![
+            agy_proxy::store::QuotaBucket {
+                bucket_id: "gemini-weekly".to_owned(),
+                group_name: "Gemini Models".to_owned(),
+                remaining_fraction: 0.8,
+                reset_at_unix: Some(now + 400_000),
+                updated_at_unix: now,
+            },
+            agy_proxy::store::QuotaBucket {
+                bucket_id: "gemini-5h".to_owned(),
+                group_name: "Gemini Models".to_owned(),
+                remaining_fraction: 0.8,
+                reset_at_unix: Some(now + 10_000),
+                updated_at_unix: now,
+            },
+        ],
+        now,
+    );
+    store_init.update_quota_buckets(
+        "pro-idle@gmail.com",
+        vec![
+            agy_proxy::store::QuotaBucket {
+                bucket_id: "gemini-weekly".to_owned(),
+                group_name: "Gemini Models".to_owned(),
+                remaining_fraction: 1.0,
+                reset_at_unix: Some(now + agy_proxy::store::WEEKLY_WINDOW_SECS),
+                updated_at_unix: now,
+            },
+            agy_proxy::store::QuotaBucket {
+                bucket_id: "gemini-5h".to_owned(),
+                group_name: "Gemini Models".to_owned(),
+                remaining_fraction: 1.0,
+                reset_at_unix: Some(now + agy_proxy::store::FIVE_HOUR_WINDOW_SECS),
+                updated_at_unix: now,
+            },
+        ],
+        now,
+    );
+    store_init.update_quota_buckets(
+        "free-idle@gmail.com",
+        vec![agy_proxy::store::QuotaBucket {
+            bucket_id: "gemini-weekly".to_owned(),
+            group_name: "Gemini Models".to_owned(),
+            remaining_fraction: 1.0,
+            reset_at_unix: Some(now + agy_proxy::store::WEEKLY_WINDOW_SECS),
+            updated_at_unix: now,
+        }],
+        now,
+    );
+    store_init
+        .disable_account(
+            "banned@gmail.com",
+            DisableKind::Banned,
+            Duration::ZERO,
+            "ToS".to_owned(),
+            now,
+        )
+        .unwrap();
+    store_init.save().await.unwrap();
+
+    let store = Arc::new(RwLock::new(store_init));
+    let state = test_app_state(
+        upstream_url,
+        mock_agy.to_string_lossy().into_owned(),
+        Arc::clone(&store),
+        ControlHandles::default(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(state)).await;
+    });
+
+    let client = loopback_client();
+
+    // Status API reports resolved `gemini-4-hydrogen-low` for `pro-idle` and explicit reason for `banned`.
+    let status_json: Value = client
+        .get(format!("http://{addr}/_proxy/auto-refresh"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let windows = status_json["windows"].as_array().unwrap();
+    let pro_win = windows
+        .iter()
+        .find(|w| w["email"] == "pro-idle@gmail.com")
+        .unwrap();
+    assert_eq!(pro_win["model"], "gemini-4-hydrogen-low");
+    assert_eq!(pro_win["window"]["state"], "needs_refresh");
+    let free_win = windows
+        .iter()
+        .find(|w| w["email"] == "free-idle@gmail.com")
+        .unwrap();
+    assert_eq!(free_win["window"]["state"], "needs_refresh");
+    let banned_win = windows
+        .iter()
+        .find(|w| w["email"] == "banned@gmail.com")
+        .unwrap();
+    assert_eq!(banned_win["window"]["state"], "ineligible");
+    assert!(
+        banned_win["window"]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("BANNED")),
+        "expected ban reason in auto-refresh status: {banned_win}"
+    );
+
+    // Real request triggers background warmup for both `pro-idle` and weekly-only `free-idle`.
+    let r = client
+        .post(format!(
+            "http://{addr}/v1internal:streamGenerateContent?alt=sse"
+        ))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::to_vec(&json!({
+                "project": "proj-a",
+                "model": "gemini-4-neon-high",
+                "request": { "contents": [{"role": "user", "parts": [{"text": "hello"}]}] }
+            }))
+            .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let _ = r.text().await.unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let s = store.read().await;
+        if s.accounts()[1]
+            .five_hour_window_until
+            .contains_key("gemini")
+            && s.accounts()[2].weekly_window_until.contains_key("gemini")
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for pro-idle and weekly-only free-idle auto-refresh"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let warmed = warmed_calls.lock().await;
+    assert!(
+        warmed
+            .iter()
+            .any(|(a, m)| a == "Bearer tok-pro" && m == "gemini-4-hydrogen-low"),
+        "expected pro-idle warmup with dynamically resolved gemini-4-hydrogen-low: {warmed:?}"
+    );
+    assert!(
+        warmed
+            .iter()
+            .any(|(a, m)| a == "Bearer tok-free" && m == "gemini-4-hydrogen-low"),
+        "expected weekly-only free-idle warmup to self-heal onto gemini-4-hydrogen-low: {warmed:?}"
+    );
+
+    server_handle.abort();
+    up_handle.abort();
+    let _ = std::fs::remove_file(&mock_agy);
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[tokio::test]
+async fn session_affinity_keeps_active_conversations_pinned_across_promote_and_recovery() {
+    let tmp = std::env::temp_dir().join(format!(
+        "agy_proxy_session_affinity_{}.json",
+        uuid::Uuid::new_v4()
+    ));
+    let (upstream_url, log, up_handle) = start_mock_upstream(|_call| async move {
+        make_sse_response(&[json!({
+            "response": {
+                "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "ok"}]}}],
+                "usageMetadata": {"promptTokenCount": 120, "cachedContentTokenCount": 80, "candidatesTokenCount": 5}
+            }
+        })])
+    })
+    .await;
+
+    let (proxy_url, store, proxy_handle) = start_proxy(
+        upstream_url,
+        vec![
+            make_account("a@gmail.com", "tok-a", "proj-a"),
+            make_account("b@gmail.com", "tok-b", "proj-b"),
+        ],
+        tmp.clone(),
+    )
+    .await;
+    let client = loopback_client();
+
+    let send_turn = |body: Value| {
+        let client = client.clone();
+        let url = format!("{proxy_url}/v1internal:streamGenerateContent?alt=sse");
+        async move {
+            let resp = client
+                .post(url)
+                .header("content-type", "application/json")
+                .body(serde_json::to_vec(&body).unwrap())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let _ = resp.text().await.unwrap();
+        }
+    };
+
+    // 1. Session 1 turn 1 starts on fill-first [0] (`a@gmail.com`).
+    send_turn(json!({
+        "project": "proj-x",
+        "model": "gemini-4-neon-high",
+        "request": {
+            "systemInstruction": {"parts": [{"text": "sys-1"}]},
+            "contents": [
+                {"role": "user", "parts": [{"text": "session-1 opening"}]}
+            ]
+        }
+    }))
+    .await;
+    assert_eq!(
+        log.calls.lock().await.last().unwrap().auth.as_deref(),
+        Some("Bearer tok-a")
+    );
+
+    // 2. Promote `b@gmail.com` to [0].
+    let prom = client
+        .post(format!("{proxy_url}/_proxy/accounts/b%40gmail.com/promote"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prom.status(), StatusCode::OK);
+
+    // 3. Session 1 turn 2 stays pinned to `a@gmail.com` instead of losing prompt cache.
+    send_turn(json!({
+        "project": "proj-x",
+        "model": "gemini-4-neon-high",
+        "request": {
+            "systemInstruction": {"parts": [{"text": "sys-1"}]},
+            "contents": [
+                {"role": "user", "parts": [{"text": "session-1 opening"}]},
+                {"role": "model", "parts": [{"text": "ok"}]},
+                {"role": "user", "parts": [{"text": "follow up"}]}
+            ]
+        }
+    }))
+    .await;
+    assert_eq!(
+        log.calls.lock().await.last().unwrap().auth.as_deref(),
+        Some("Bearer tok-a"),
+        "ongoing session must stay pinned to a@gmail.com after promote"
+    );
+
+    // 4. Brand-new Session 2 (turn 1) routes to the newly promoted [0] (`b@gmail.com`).
+    send_turn(json!({
+        "project": "proj-x",
+        "model": "gemini-4-neon-high",
+        "request": {
+            "systemInstruction": {"parts": [{"text": "sys-1"}]},
+            "contents": [
+                {"role": "user", "parts": [{"text": "session-2 opening"}]}
+            ]
+        }
+    }))
+    .await;
+    assert_eq!(
+        log.calls.lock().await.last().unwrap().auth.as_deref(),
+        Some("Bearer tok-b"),
+        "new session must use promoted [0] b@gmail.com"
+    );
+
+    // 5. Once `a@gmail.com` enters cooldown, Session 1 turn 3 fails over cleanly to `b@gmail.com`
+    //    and re-pins there.
+    {
+        let now = agy_proxy::store::now_unix();
+        store.write().await.mark_group_cooldown(
+            "a@gmail.com",
+            "gemini",
+            Duration::from_secs(3_600),
+            "429".to_owned(),
+            now,
+        );
+    }
+    send_turn(json!({
+        "project": "proj-x",
+        "model": "gemini-4-neon-high",
+        "request": {
+            "systemInstruction": {"parts": [{"text": "sys-1"}]},
+            "contents": [
+                {"role": "user", "parts": [{"text": "session-1 opening"}]},
+                {"role": "model", "parts": [{"text": "ok"}]},
+                {"role": "user", "parts": [{"text": "follow up"}]},
+                {"role": "model", "parts": [{"text": "ok"}]},
+                {"role": "user", "parts": [{"text": "after cooldown"}]}
+            ]
+        }
+    }))
+    .await;
+    assert_eq!(
+        log.calls.lock().await.last().unwrap().auth.as_deref(),
+        Some("Bearer tok-b"),
+        "session must fail over when pinned account enters cooldown"
+    );
+
+    // 6. When `a@gmail.com` recovers and is promoted back to [0], Session 1 turn 4 stays
+    //    on `b@gmail.com` so it does not drop its rebuilt cache by bouncing back.
+    {
+        let mut s = store.write().await;
+        s.enable_account("a@gmail.com", true).unwrap();
+        s.promote_account("a@gmail.com").unwrap();
+    }
+    send_turn(json!({
+        "project": "proj-x",
+        "model": "gemini-4-neon-high",
+        "request": {
+            "systemInstruction": {"parts": [{"text": "sys-1"}]},
+            "contents": [
+                {"role": "user", "parts": [{"text": "session-1 opening"}]},
+                {"role": "model", "parts": [{"text": "ok"}]},
+                {"role": "user", "parts": [{"text": "follow up"}]},
+                {"role": "model", "parts": [{"text": "ok"}]},
+                {"role": "user", "parts": [{"text": "after cooldown"}]},
+                {"role": "model", "parts": [{"text": "ok"}]},
+                {"role": "user", "parts": [{"text": "after a recovery"}]}
+            ]
+        }
+    }))
+    .await;
+    assert_eq!(
+        log.calls.lock().await.last().unwrap().auth.as_deref(),
+        Some("Bearer tok-b"),
+        "session must stay on b@gmail.com after a@gmail.com recovers"
+    );
 
     proxy_handle.abort();
     up_handle.abort();
