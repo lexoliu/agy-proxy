@@ -2242,6 +2242,7 @@ mod tests {
             auto_refresh_jitter: Duration::from_millis(5),
             network_retry_max: Duration::from_secs(1),
             network_retry_interval: Duration::from_millis(20),
+            auto_approve_review: true,
             oauth_client_id: "cid".to_owned(),
             oauth_client_secret: "csec".to_owned(),
         };
