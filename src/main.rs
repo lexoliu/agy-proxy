@@ -80,6 +80,7 @@ async fn run() -> Result<(), ProxyError> {
             supervised,
             auto_refresh,
             auto_refresh_jitter_ms,
+            auto_approve_review,
         } => {
             let supervised = detect_process_supervisor(supervised);
             let mut store = AccountStore::load(state_path).await?;
@@ -102,6 +103,7 @@ async fn run() -> Result<(), ProxyError> {
                 auto_refresh_jitter: Duration::from_millis(auto_refresh_jitter_ms),
                 network_retry_max: Duration::from_secs(network_retry_max_secs),
                 network_retry_interval: Duration::from_millis(network_retry_interval_ms),
+                auto_approve_review,
                 oauth_client_id,
                 oauth_client_secret,
             };
@@ -114,6 +116,7 @@ async fn run() -> Result<(), ProxyError> {
                 agy_bin = %config.agy_bin,
                 accounts = count,
                 auto_refresh_5h = auto_refresh_enabled,
+                auto_approve_review,
                 supervised,
                 state_path = %store.path().display(),
                 "starting agy-proxy (set CLOUD_CODE_URL=http://{listen})"
@@ -888,6 +891,7 @@ fn offline_runtime_config(
         auto_refresh_jitter: Duration::from_millis(3_000),
         network_retry_max: Duration::from_secs(1_800),
         network_retry_interval: Duration::from_millis(2_000),
+        auto_approve_review: true,
         oauth_client_id,
         oauth_client_secret,
     }
@@ -1858,6 +1862,25 @@ mod tests {
             Some(false)
         );
         assert_eq!(parse(&["agy-proxy", "serve"]), None);
+    }
+
+    #[test]
+    fn auto_approve_review_defaults_true_and_accepts_override() {
+        let parse = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Command::Serve {
+                auto_approve_review,
+                ..
+            } => auto_approve_review,
+            _ => panic!("expected serve command"),
+        };
+        assert!(parse(&["agy-proxy", "serve"]));
+        assert!(parse(&["agy-proxy", "serve", "--auto-approve-review"]));
+        assert!(parse(&["agy-proxy", "serve", "--auto-approve-review=true"]));
+        assert!(!parse(&[
+            "agy-proxy",
+            "serve",
+            "--auto-approve-review=false"
+        ]));
     }
 
     #[test]

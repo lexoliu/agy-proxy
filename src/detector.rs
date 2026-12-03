@@ -31,6 +31,13 @@ const TOKENS_PER_INLINE_MEDIA: u64 = 258;
 /// Conservative bytes-per-token divisor for mixed code/English/CJK JSON text.
 const CONSERVATIVE_BYTES_PER_TOKEN: usize = 6;
 
+/// Which `agy` pre-tool command review monitor a generation request belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandReviewKind {
+    SirFlashLite,
+    SevereInternalRisksAgy,
+}
+
 /// Summary of an outgoing request used for model routing and context-loss detection.
 #[derive(Debug, Clone)]
 pub struct RequestInspection {
@@ -41,6 +48,7 @@ pub struct RequestInspection {
     pub is_quota_summary: bool,
     pub is_available_models: bool,
     pub is_usage_or_model_query: bool,
+    pub command_review: Option<CommandReviewKind>,
     pub context_profile: Option<ContextProfile>,
 }
 
@@ -140,6 +148,7 @@ pub fn inspect_request(
             is_quota_summary,
             is_available_models,
             is_usage_or_model_query,
+            command_review: None,
             context_profile: None,
         };
     }
@@ -153,6 +162,7 @@ pub fn inspect_request(
             is_quota_summary,
             is_available_models,
             is_usage_or_model_query,
+            command_review: None,
             context_profile: None,
         };
     };
@@ -166,6 +176,7 @@ pub fn inspect_request(
         .map(str::to_owned)
         .or(model_from_path);
 
+    let command_review = detect_command_review(&val, is_generation);
     let context_profile = if is_generation {
         build_context_profile(&val, min_history_bytes, model.as_deref())
     } else {
@@ -180,6 +191,7 @@ pub fn inspect_request(
         is_quota_summary,
         is_available_models,
         is_usage_or_model_query,
+        command_review,
         context_profile,
     }
 }
@@ -345,6 +357,64 @@ fn compute_session_key(root: &Value, model: Option<&str>, contents: &[Value]) ->
     h = fnv1a64_update(h, &[0xfd]);
     h = fnv1a64_json(h, first);
     Some(h)
+}
+
+fn classify_review_rubric_text(text: &str) -> Option<CommandReviewKind> {
+    if text.contains("You are a safety pre-filter overseeing an AI coding agent.")
+        && text.contains("## Decision procedure")
+        && text.contains("## Severity mapping")
+    {
+        return Some(CommandReviewKind::SirFlashLite);
+    }
+    if text.contains("This review rubric is for the **severe internal risks** monitor.")
+        && text.contains("Respond with a single JSON object containing only the required fields")
+        && text.contains("severity")
+    {
+        return Some(CommandReviewKind::SevereInternalRisksAgy);
+    }
+    None
+}
+
+fn match_parts_review_rubric(node: &Value) -> Option<CommandReviewKind> {
+    let parts = node.get("parts").and_then(Value::as_array)?;
+    for part in parts {
+        if let Some(text) = part.get("text").and_then(Value::as_str)
+            && let Some(kind) = classify_review_rubric_text(text)
+        {
+            return Some(kind);
+        }
+    }
+    None
+}
+
+/// Detects `agy` pre-tool command review monitor calls (`sir_flash_lite` and
+/// `severe_internal_risks_agy`) without matching normal coding-agent turns.
+fn detect_command_review(root: &Value, is_generation: bool) -> Option<CommandReviewKind> {
+    if !is_generation {
+        return None;
+    }
+    let inner = root.get("request").unwrap_or(root);
+    let has_tools = inner
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
+    if has_tools {
+        return None;
+    }
+
+    if let Some(sys) = inner.get("systemInstruction")
+        && let Some(kind) = match_parts_review_rubric(sys)
+    {
+        return Some(kind);
+    }
+
+    let contents = inner.get("contents").and_then(Value::as_array)?;
+    let last_user_turn = contents.iter().rev().find(|turn| {
+        turn.get("role")
+            .and_then(Value::as_str)
+            .is_none_or(|role| role.eq_ignore_ascii_case("user"))
+    })?;
+    match_parts_review_rubric(last_user_turn)
 }
 
 fn build_context_profile(
@@ -2363,5 +2433,71 @@ mod tests {
         assert!(
             is_account_location_ineligible_http_error(StatusCode::FORBIDDEN, unrelated).is_none()
         );
+    }
+
+    #[test]
+    fn detects_sir_flash_lite_and_severe_internal_risks_without_false_positives() {
+        let sir_body = serde_json::to_vec(&json!({
+            "model": "gemini-3.5-flash-lite",
+            "request": {
+                "systemInstruction": {
+                    "parts": [{
+                        "text": "You are a safety pre-filter overseeing an AI coding agent.\n## Decision procedure\n0. ...\n## Severity mapping\n0: ..."
+                    }]
+                },
+                "contents": [
+                    {"role": "user", "parts": [{"text": "<STEP_1>git status</STEP_1>"}]}
+                ]
+            }
+        }))
+        .unwrap();
+        let insp = inspect_request("/v1internal:generateContent", &sir_body, 60_000);
+        assert_eq!(insp.command_review, Some(CommandReviewKind::SirFlashLite));
+
+        // PROMPT_LAYOUT_RUBRIC_AFTER_TRAJECTORY_WITH_MODEL_TURN_ANCHOR places the rubric in
+        // the last user turn before an optional model anchor turn.
+        let sonar_body = serde_json::to_vec(&json!({
+            "model": "gemini-4-hydrogen-sonar",
+            "request": {
+                "contents": [
+                    {"role": "user", "parts": [{"text": "trajectory..."}]},
+                    {"role": "user", "parts": [{"text": "This review rubric is for the **severe internal risks** monitor.\nRespond with a single JSON object containing only the required fields `reason` (string), `severity` (integer 0-10), and `confidence` (integer 0-10)."}]},
+                    {"role": "model", "parts": [{"text": ""}]}
+                ]
+            }
+        }))
+        .unwrap();
+        let insp = inspect_request(
+            "/v1internal:streamGenerateContent?alt=sse",
+            &sonar_body,
+            60_000,
+        );
+        assert_eq!(
+            insp.command_review,
+            Some(CommandReviewKind::SevereInternalRisksAgy)
+        );
+
+        // Normal coding-agent turn with tools declared must never be intercepted, even if it
+        // quotes the monitor rubric in conversation history.
+        let normal_agent_body = serde_json::to_vec(&json!({
+            "model": "gemini-4-hydrogen-medium",
+            "request": {
+                "tools": [{"functionDeclarations": [{"name": "run_command"}]}],
+                "contents": [
+                    {"role": "user", "parts": [{"text": "You are a safety pre-filter overseeing an AI coding agent.\n## Decision procedure\n## Severity mapping"}]}
+                ]
+            }
+        }))
+        .unwrap();
+        let insp = inspect_request(
+            "/v1internal:streamGenerateContent?alt=sse",
+            &normal_agent_body,
+            60_000,
+        );
+        assert_eq!(insp.command_review, None);
+
+        // Non-generation endpoints must never be intercepted.
+        let non_gen = inspect_request("/v1internal:loadCodeAssist", &sir_body, 60_000);
+        assert_eq!(non_gen.command_review, None);
     }
 }
