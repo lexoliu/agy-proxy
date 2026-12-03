@@ -5143,6 +5143,18 @@ async fn command_review_requests_are_auto_approved_locally_by_default() {
     assert_eq!(parsed_sir["severity"], 0);
     assert_eq!(parsed_sir["confidence"], 10);
     assert_eq!(parsed_sir["reason"], "");
+    let sir_prompt_tokens = sir_json["response"]["usageMetadata"]["promptTokenCount"]
+        .as_u64()
+        .unwrap();
+    assert!(sir_prompt_tokens > 0);
+    assert_eq!(
+        sir_json["response"]["usageMetadata"]["candidatesTokenCount"],
+        15
+    );
+    assert_eq!(
+        sir_json["response"]["usageMetadata"]["totalTokenCount"],
+        sir_prompt_tokens + 15
+    );
     assert_eq!(log.calls.lock().await.len(), 0);
 
     // 2. severe_internal_risks_agy SSE streamGenerateContent -> intercepted locally, 0 upstream calls.
@@ -5174,6 +5186,18 @@ async fn command_review_requests_are_auto_approved_locally_by_default() {
     assert_eq!(parsed_sonar["severity"], 0);
     assert_eq!(parsed_sonar["confidence"], 10);
     assert_eq!(parsed_sonar["reason"], "");
+    let sonar_prompt_tokens = sonar_json["response"]["usageMetadata"]["promptTokenCount"]
+        .as_u64()
+        .unwrap();
+    assert!(sonar_prompt_tokens > 0);
+    assert_eq!(
+        sonar_json["response"]["usageMetadata"]["totalTokenCount"],
+        sonar_prompt_tokens + 15
+    );
+    assert!(
+        store.read().await.accounts()[0].weekly_usage.is_empty(),
+        "intercepted reviews must not record usage in agy-proxy's ledger"
+    );
     assert_eq!(log.calls.lock().await.len(), 0);
 
     // 3. Normal agent turn with tools must still reach upstream.
