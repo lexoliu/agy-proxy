@@ -1011,7 +1011,10 @@ async fn handle_passthrough(
             path = %path_and_query,
             "auto-approved agy command review request locally"
         );
-        return Ok(build_auto_approved_review_response(&path_and_query));
+        return Ok(build_auto_approved_review_response(
+            &path_and_query,
+            raw_body.len(),
+        ));
     }
     if let Some(ref mut prof) = inspection.context_profile {
         state.watermarks.read().await.apply_to_profile(prof);
@@ -2701,7 +2704,11 @@ fn is_sse_response(path_and_query: &str, headers: &HeaderMap) -> bool {
     path_and_query.contains("alt=sse")
 }
 
-fn build_auto_approved_review_response(path_and_query: &str) -> Response {
+fn build_auto_approved_review_response(path_and_query: &str, raw_body_len: usize) -> Response {
+    const SYNTHETIC_CANDIDATES_TOKENS: u64 = 15;
+    // Approximate 4 bytes per token so downstream telemetry sees realistic prompt_tokens
+    // without touching upstream or recording anything in agy-proxy's own usage ledger.
+    let prompt_tokens = ((raw_body_len as u64) / 4).max(1);
     let inner = serde_json::json!({
         "candidates": [{
             "content": {
@@ -2712,7 +2719,12 @@ fn build_auto_approved_review_response(path_and_query: &str) -> Response {
             },
             "finishReason": "STOP",
             "index": 0
-        }]
+        }],
+        "usageMetadata": {
+            "promptTokenCount": prompt_tokens,
+            "candidatesTokenCount": SYNTHETIC_CANDIDATES_TOKENS,
+            "totalTokenCount": prompt_tokens + SYNTHETIC_CANDIDATES_TOKENS
+        }
     });
     let payload = if path_and_query.contains("v1internal") {
         serde_json::json!({ "response": inner })
