@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Body;
@@ -18,12 +18,13 @@ use tokio::sync::{Mutex, RwLock, watch};
 use crate::config::RuntimeConfig;
 use crate::detector::{
     ContextLossSource, ContextProfile, ContextWatermarkCache, QuotaScope, RequestInspection,
-    SseEventScanner, StreamVerdict, classify_quota_scope, evaluate_chunk_json,
-    extract_antigravity_cli_user_agent, extract_available_models, extract_candidate_text,
-    extract_quota_buckets_from_summary, extract_usage_delta, finalize_eof_verdict, inspect_request,
-    is_account_disabled_http_error, is_account_location_ineligible_http_error,
-    is_account_verification_http_error, is_authoritative_catalog_request, is_disabled_model_entry,
-    is_model_not_found_http_error, is_quota_http_error, normalize_model_id, parse_quota_cooldown,
+    SseEventScanner, StreamVerdict, chunk_has_generated_output, classify_quota_scope,
+    evaluate_chunk_json, extract_antigravity_cli_user_agent, extract_available_models,
+    extract_candidate_text, extract_quota_buckets_from_summary, extract_usage_delta,
+    finalize_eof_verdict, inspect_request, is_account_disabled_http_error,
+    is_account_location_ineligible_http_error, is_account_verification_http_error,
+    is_authoritative_catalog_request, is_disabled_model_entry, is_model_not_found_http_error,
+    is_quota_http_error, normalize_model_id, parse_quota_cooldown,
 };
 use crate::error::{ProxyError, format_reqwest_error};
 use crate::oauth::refresh_access_token;
@@ -37,6 +38,7 @@ use crate::replay::{
     extract_project_from_load_code_assist, extract_verification_required_from_load_code_assist,
     filter_request_headers, filter_response_headers, prepare_body_for_account,
 };
+use crate::stats::{RequestStatRecord, RequestTiming, StatsQuery, StatsStore};
 use crate::store::{
     AccountRecord, AccountSnapshot, AccountStore, AutoRefreshConfig, DisableKind,
     FiveHourWindowState, PersistSnapshot, QuotaBucket, UsageDelta, UsageTotals, model_quota_group,
@@ -211,6 +213,7 @@ impl Drop for ActiveRequestGuard {
 #[derive(Clone)]
 pub struct AppState {
     pub store: Arc<RwLock<AccountStore>>,
+    pub stats: Arc<StatsStore>,
     pub watermarks: Arc<RwLock<ContextWatermarkCache>>,
     pub session_affinity: Arc<RwLock<SessionAffinityCache>>,
     pub auto_refresh_lock: Arc<Mutex<()>>,
@@ -272,6 +275,7 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/_proxy/health", get(handle_health))
         .route("/_proxy/status", get(handle_status))
+        .route("/_proxy/stats", get(handle_stats))
         .route("/_proxy/restart", post(handle_restart))
         .route(
             "/_proxy/auto-refresh",
@@ -713,6 +717,49 @@ async fn handle_health(State(state): State<AppState>) -> impl IntoResponse {
 
 async fn handle_status(State(state): State<AppState>) -> impl IntoResponse {
     axum::Json(build_status_json(&state, Vec::new()).await)
+}
+
+#[derive(Debug, Deserialize)]
+struct StatsHttpQuery {
+    #[serde(default)]
+    since: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    account: Option<String>,
+    #[serde(default)]
+    by_account: bool,
+}
+
+async fn handle_stats(
+    State(state): State<AppState>,
+    Query(q): Query<StatsHttpQuery>,
+) -> Result<impl IntoResponse, ProxyError> {
+    let resolved_account = if let Some(ref target) = q.account {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            let store = state.store.read().await;
+            Some(
+                store
+                    .snapshot_for_target(trimmed)
+                    .map(|snap| snap.email)
+                    .unwrap_or_else(|_| trimmed.to_owned()),
+            )
+        }
+    } else {
+        None
+    };
+
+    let query = StatsQuery {
+        since: q.since,
+        model: q.model,
+        account: resolved_account,
+        by_account: q.by_account,
+    };
+    let report = state.stats.query(&query, now_unix()).await?;
+    Ok(axum::Json(report))
 }
 
 async fn handle_refresh_quotas(State(state): State<AppState>) -> impl IntoResponse {
@@ -1420,6 +1467,7 @@ async fn execute_passthrough_loop(
         if !is_sse_req {
             upstream_req = upstream_req.timeout(NON_STREAMING_UPSTREAM_TIMEOUT);
         }
+        let attempt_started_at = Instant::now();
         let resp = match upstream_req.send().await {
             Ok(r) => r,
             Err(err) => {
@@ -1575,6 +1623,7 @@ async fn execute_passthrough_loop(
                 &ctx.state,
                 &snap.email,
                 prior_wm_tokens,
+                attempt_started_at,
                 Arc::clone(&ctx.req_guard),
             )
             .await
@@ -1851,6 +1900,8 @@ async fn execute_passthrough_loop(
             if ctx.inspection.is_generation
                 && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&resp_bytes)
             {
+                let non_streaming_timing =
+                    RequestTiming::non_streaming(attempt_started_at, Instant::now());
                 match evaluate_chunk_json(
                     &val,
                     ctx.inspection.context_profile.as_ref(),
@@ -1888,6 +1939,7 @@ async fn execute_passthrough_loop(
                                     ctx.inspection.model.as_deref(),
                                     ctx.inspection.context_profile.as_ref(),
                                     &delta,
+                                    Some(non_streaming_timing),
                                 )
                                 .await;
                             }
@@ -1951,6 +2003,7 @@ async fn execute_passthrough_loop(
                                 ctx.inspection.model.as_deref(),
                                 ctx.inspection.context_profile.as_ref(),
                                 &delta,
+                                Some(non_streaming_timing),
                             )
                             .await;
                         }
@@ -2165,6 +2218,7 @@ async fn persist_usage(
     model: Option<&str>,
     context_profile: Option<&ContextProfile>,
     delta: &UsageDelta,
+    timing: Option<RequestTiming>,
 ) {
     let now = now_unix();
     let snapshot = {
@@ -2181,6 +2235,28 @@ async fn persist_usage(
             .write()
             .await
             .record(prof, delta.prompt_tokens, now);
+    }
+    if let Some(timing) = timing {
+        let model_key = model
+            .map(normalize_model_id)
+            .filter(|m| !m.is_empty())
+            .unwrap_or("unknown")
+            .to_owned();
+        let record = RequestStatRecord::from_usage(now, model_key, email.to_owned(), delta, timing);
+        tracing::info!(
+            account = %record.account,
+            model = %record.model,
+            streaming = record.streaming,
+            output_tokens = record.output_tokens,
+            thoughts_tokens = record.thoughts_tokens,
+            ttft_ms = ?record.ttft_ms,
+            decode_ms = ?record.decode_ms,
+            total_ms = record.total_ms,
+            decode_tps = ?record.decode_tps().map(|v| (v * 10.0).round() / 10.0),
+            e2e_tps = ?record.e2e_tps().map(|v| (v * 10.0).round() / 10.0),
+            "recorded generation TPS stats"
+        );
+        state.stats.append_logged(&record).await;
     }
 }
 
@@ -2377,6 +2453,7 @@ async fn handle_sse_stream(
     state: &AppState,
     email: &str,
     prior_watermark_regression_tokens: Option<u64>,
+    started_at: Instant,
     req_guard: Arc<ActiveRequestGuard>,
 ) -> Result<SseOutcome, ProxyError> {
     let status = resp.status();
@@ -2393,6 +2470,7 @@ async fn handle_sse_stream(
     let mut buffered_raw = Vec::new();
     let mut collected_text = String::new();
     let mut last_usage: Option<UsageDelta> = None;
+    let mut first_token_at: Option<Instant> = None;
 
     while let Some(chunk_res) = upstream.next().await {
         let chunk = chunk_res?;
@@ -2406,6 +2484,9 @@ async fn handle_sse_stream(
             let Ok(val) = serde_json::from_str::<serde_json::Value>(&ev) else {
                 continue;
             };
+            if first_token_at.is_none() && chunk_has_generated_output(&val) {
+                first_token_at = Some(Instant::now());
+            }
             if let Some(delta) = extract_usage_delta(&val) {
                 last_usage = Some(delta);
             }
@@ -2473,6 +2554,8 @@ async fn handle_sse_stream(
                 upstream,
                 scanner,
                 last_usage,
+                started_at,
+                first_token_at,
                 state.clone(),
                 email.to_owned(),
                 inspection.model.clone(),
@@ -2492,6 +2575,9 @@ async fn handle_sse_stream(
     if let Some(tail) = scanner.finish()
         && let Ok(val) = serde_json::from_str::<serde_json::Value>(&tail)
     {
+        if first_token_at.is_none() && chunk_has_generated_output(&val) {
+            first_token_at = Some(Instant::now());
+        }
         if let Some(delta) = extract_usage_delta(&val) {
             last_usage = Some(delta);
         }
@@ -2534,12 +2620,15 @@ async fn handle_sse_stream(
                         );
                     }
                     if let Some(delta) = last_usage {
+                        let timing =
+                            RequestTiming::streaming(started_at, first_token_at, Instant::now());
                         persist_usage(
                             state,
                             email,
                             inspection.model.as_deref(),
                             inspection.context_profile.as_ref(),
                             &delta,
+                            Some(timing),
                         )
                         .await;
                     }
@@ -2557,12 +2646,15 @@ async fn handle_sse_stream(
             }
             StreamVerdict::Healthy => {
                 if let Some(delta) = last_usage {
+                    let timing =
+                        RequestTiming::streaming(started_at, first_token_at, Instant::now());
                     persist_usage(
                         state,
                         email,
                         inspection.model.as_deref(),
                         inspection.context_profile.as_ref(),
                         &delta,
+                        Some(timing),
                     )
                     .await;
                 }
@@ -2592,12 +2684,14 @@ async fn handle_sse_stream(
         }
         StreamVerdict::Healthy | StreamVerdict::NeedMore => {
             if let Some(delta) = last_usage {
+                let timing = RequestTiming::streaming(started_at, first_token_at, Instant::now());
                 persist_usage(
                     state,
                     email,
                     inspection.model.as_deref(),
                     inspection.context_profile.as_ref(),
                     &delta,
+                    Some(timing),
                 )
                 .await;
             }
@@ -2615,6 +2709,8 @@ struct RelayTrackState<S> {
     upstream: S,
     scanner: SseEventScanner,
     last_usage: Option<UsageDelta>,
+    started_at: Instant,
+    first_token_at: Option<Instant>,
     recorded: bool,
     state: AppState,
     email: String,
@@ -2629,6 +2725,8 @@ fn build_tracked_relay_stream<S>(
     upstream: S,
     scanner: SseEventScanner,
     last_usage: Option<UsageDelta>,
+    started_at: Instant,
+    first_token_at: Option<Instant>,
     state: AppState,
     email: String,
     model: Option<String>,
@@ -2643,6 +2741,8 @@ where
         upstream,
         scanner,
         last_usage,
+        started_at,
+        first_token_at,
         recorded: false,
         state,
         email,
@@ -2658,10 +2758,13 @@ where
         match st.upstream.next().await {
             Some(Ok(chunk)) => {
                 for ev in st.scanner.push(&chunk) {
-                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&ev)
-                        && let Some(delta) = extract_usage_delta(&val)
-                    {
-                        st.last_usage = Some(delta);
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&ev) {
+                        if st.first_token_at.is_none() && chunk_has_generated_output(&val) {
+                            st.first_token_at = Some(Instant::now());
+                        }
+                        if let Some(delta) = extract_usage_delta(&val) {
+                            st.last_usage = Some(delta);
+                        }
                     }
                 }
                 Some((Ok(chunk), st))
@@ -2672,17 +2775,27 @@ where
                     st.recorded = true;
                     if let Some(tail) = st.scanner.finish()
                         && let Ok(val) = serde_json::from_str::<serde_json::Value>(&tail)
-                        && let Some(delta) = extract_usage_delta(&val)
                     {
-                        st.last_usage = Some(delta);
+                        if st.first_token_at.is_none() && chunk_has_generated_output(&val) {
+                            st.first_token_at = Some(Instant::now());
+                        }
+                        if let Some(delta) = extract_usage_delta(&val) {
+                            st.last_usage = Some(delta);
+                        }
                     }
                     if let Some(ref delta) = st.last_usage {
+                        let timing = RequestTiming::streaming(
+                            st.started_at,
+                            st.first_token_at,
+                            Instant::now(),
+                        );
                         persist_usage(
                             &st.state,
                             &st.email,
                             st.model.as_deref(),
                             st.context_profile.as_ref(),
                             delta,
+                            Some(timing),
                         )
                         .await;
                     }
@@ -3039,6 +3152,7 @@ mod tests {
         let (control, _rx) = ControlHandles::new();
         let state = AppState {
             store: Arc::clone(&store),
+            stats: Arc::new(StatsStore::for_state_path(&dir.join("accounts.json"))),
             watermarks: Arc::new(RwLock::new(ContextWatermarkCache::default())),
             session_affinity: Arc::new(RwLock::new(SessionAffinityCache::new())),
             auto_refresh_lock: Arc::new(Mutex::new(())),

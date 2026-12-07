@@ -183,6 +183,33 @@ pub enum Command {
         json: bool,
     },
 
+    /// Show per-model generation speed (TPS) and latency (TTFT) statistics.
+    Stats {
+        /// Time window filter (`1h`, `24h`, `7d`, `30d`, or `all`).
+        #[arg(long, default_value = "all")]
+        since: String,
+
+        /// Filter by model id (case-insensitive substring match).
+        #[arg(long)]
+        model: Option<String>,
+
+        /// Filter by account email, label, or 0-based index.
+        #[arg(long)]
+        account: Option<String>,
+
+        /// Break down statistics by `(model, account)` instead of aggregating across accounts.
+        #[arg(long)]
+        by_account: bool,
+
+        /// Emit machine-readable JSON instead of the formatted table.
+        #[arg(long)]
+        json: bool,
+
+        /// Base URL of a running `agy-proxy serve` instance.
+        #[arg(long, env = "AGY_PROXY_URL", default_value = "http://127.0.0.1:18787")]
+        proxy_url: String,
+    },
+
     /// Re-enable a disabled or cooled-down account (clears active quota cooldowns by default).
     Enable {
         /// Account email or 0-based index.
