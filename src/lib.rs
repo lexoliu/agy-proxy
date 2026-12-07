@@ -6,4 +6,5 @@ pub mod pricing;
 pub mod probe;
 pub mod proxy;
 pub mod replay;
+pub mod stats;
 pub mod store;

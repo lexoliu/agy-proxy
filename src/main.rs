@@ -29,6 +29,7 @@ use agy_proxy::proxy::{
     AppState, ControlHandles, SessionAffinityCache, ShutdownMode, build_router,
     run_auto_refresh_sweep, run_recovery_verifier_once,
 };
+use agy_proxy::stats::{MetricSummary, StatsQuery, StatsReport, StatsStore};
 use agy_proxy::store::{
     AccountStore, AutoRefreshConfig, DisableKind, FiveHourWindowState, QuotaBucket, TokenCounters,
     UsageTotals, format_account_meta_line, format_compact_tokens, format_duration_compact,
@@ -124,8 +125,10 @@ async fn run() -> Result<(), ProxyError> {
 
             let (control, shutdown_rx) = ControlHandles::new();
             let control = control.with_lifecycle(supervised, shutdown_grace_secs.max(1));
+            let stats_store = Arc::new(StatsStore::for_state_path(store.path()));
             let app_state = AppState {
                 store: Arc::new(RwLock::new(store)),
+                stats: stats_store,
                 watermarks: Arc::new(RwLock::new(ContextWatermarkCache::new())),
                 session_affinity: Arc::new(RwLock::new(SessionAffinityCache::new())),
                 auto_refresh_lock: Arc::new(Mutex::new(())),
@@ -269,6 +272,26 @@ async fn run() -> Result<(), ProxyError> {
                 println!("{rendered}");
             } else {
                 print_usage_breakdown_view(&selected, now_unix());
+            }
+        }
+
+        Command::Stats {
+            since,
+            model,
+            account,
+            by_account,
+            json,
+            proxy_url,
+        } => {
+            let report = load_stats_report(
+                &http, &proxy_url, state_path, since, model, account, by_account,
+            )
+            .await?;
+            if json {
+                let rendered = serde_json::to_string_pretty(&report)?;
+                println!("{rendered}");
+            } else {
+                print_stats_report_view(&report);
             }
         }
 
@@ -647,8 +670,10 @@ async fn run() -> Result<(), ProxyError> {
                             oauth_client_id,
                             oauth_client_secret,
                         );
+                        let stats_store = Arc::new(StatsStore::for_state_path(store.path()));
                         let state = AppState {
                             store: Arc::new(RwLock::new(store)),
+                            stats: stats_store,
                             watermarks: Arc::new(RwLock::new(ContextWatermarkCache::new())),
                             session_affinity: Arc::new(RwLock::new(SessionAffinityCache::new())),
                             auto_refresh_lock: Arc::new(Mutex::new(())),
@@ -1614,6 +1639,189 @@ fn print_usage_breakdown_view(items: &[AccountDisplayItem], now: u64) {
     println!("{}", render_usage_breakdown_view(items, now, &s));
 }
 
+async fn load_stats_report(
+    http: &reqwest::Client,
+    proxy_url: &str,
+    state_path: std::path::PathBuf,
+    since: String,
+    model: Option<String>,
+    account: Option<String>,
+    by_account: bool,
+) -> Result<StatsReport, ProxyError> {
+    let base = proxy_url.trim_end_matches('/');
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    serializer.append_pair("since", &since);
+    if let Some(ref m) = model {
+        serializer.append_pair("model", m);
+    }
+    if let Some(ref a) = account {
+        serializer.append_pair("account", a);
+    }
+    if by_account {
+        serializer.append_pair("by_account", "true");
+    }
+    let url = format!("{base}/_proxy/stats?{}", serializer.finish());
+    if let Some(v) = send_live_control_json(http.get(&url).timeout(Duration::from_secs(5))).await? {
+        return serde_json::from_value(v)
+            .map_err(|e| ProxyError::Control(format!("invalid stats JSON: {e}")));
+    }
+
+    let resolved_account = if let Some(ref target) = account {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            let store = AccountStore::load(state_path.clone()).await?;
+            Some(
+                store
+                    .snapshot_for_target(trimmed)
+                    .map(|snap| snap.email)
+                    .unwrap_or_else(|_| trimmed.to_owned()),
+            )
+        }
+    } else {
+        None
+    };
+
+    let stats_store = StatsStore::for_state_path(&state_path);
+    stats_store
+        .query(
+            &StatsQuery {
+                since: Some(since),
+                model,
+                account: resolved_account,
+                by_account,
+            },
+            now_unix(),
+        )
+        .await
+}
+
+fn format_latency_ms(ms: f64) -> String {
+    if ms >= 10_000.0 {
+        format!("{:.1}s", ms / 1_000.0)
+    } else if ms >= 1_000.0 {
+        format!("{:.2}s", ms / 1_000.0)
+    } else {
+        format!("{:.0}ms", ms)
+    }
+}
+
+fn format_tps_triple(summary: Option<&MetricSummary>) -> String {
+    match summary {
+        Some(m) => format!("{:5.1} / {:5.1} / {:5.1}", m.avg, m.p50, m.p95),
+        None => "-".to_owned(),
+    }
+}
+
+fn format_ttft_triple(summary: Option<&MetricSummary>) -> String {
+    match summary {
+        Some(m) => format!(
+            "{:>6} / {:>6} / {:>6}",
+            format_latency_ms(m.avg),
+            format_latency_ms(m.p50),
+            format_latency_ms(m.p95),
+        ),
+        None => "-".to_owned(),
+    }
+}
+
+fn render_stats_report_view(report: &StatsReport, s: &AnsiStyle) -> String {
+    let mut lines = Vec::new();
+    let header = format!(
+        "Model TPS stats · window={} · reqs={} · gen={} tokens",
+        report.since,
+        report.total_requests,
+        format_compact_tokens(report.total_generated_tokens),
+    );
+    lines.push(s.bold(&header));
+
+    if report.rows.is_empty() {
+        lines.push(format!(
+            "  {}",
+            s.dim(&format!(
+                "○ no generation TPS records matched (window={})",
+                report.since
+            ))
+        ));
+        return lines.join("\n");
+    }
+
+    lines.push(String::new());
+
+    let model_w = report
+        .rows
+        .iter()
+        .map(|r| r.model.len())
+        .max()
+        .unwrap_or(5)
+        .max(5);
+    let acct_w = report
+        .rows
+        .iter()
+        .filter_map(|r| r.account.as_deref().map(str::len))
+        .max()
+        .unwrap_or(7)
+        .max(7);
+
+    const DECODE_HDR: &str = "decode TPS (avg/p50/p95)";
+    const E2E_HDR: &str = "e2e TPS (avg/p50/p95)";
+    const TTFT_HDR: &str = "TTFT (avg/p50/p95)";
+
+    let decode_w = DECODE_HDR.len();
+    let e2e_w = E2E_HDR.len();
+    let ttft_w = TTFT_HDR.len().max(24);
+
+    if report.by_account {
+        lines.push(s.dim(&format!(
+            "{:<model_w$}  {:<acct_w$}  {:>5}  {:>8}  {:>decode_w$}  {:>e2e_w$}  {:>ttft_w$}",
+            "model", "account", "reqs", "gen tok", DECODE_HDR, E2E_HDR, TTFT_HDR,
+        )));
+    } else {
+        lines.push(s.dim(&format!(
+            "{:<model_w$}  {:>5}  {:>8}  {:>decode_w$}  {:>e2e_w$}  {:>ttft_w$}",
+            "model", "reqs", "gen tok", DECODE_HDR, E2E_HDR, TTFT_HDR,
+        )));
+    }
+
+    for row in &report.rows {
+        let decode_col = format!("{:>decode_w$}", format_tps_triple(row.decode_tps.as_ref()));
+        let decode_styled = if row.decode_tps.is_some() {
+            s.paint("36", &decode_col)
+        } else {
+            s.dim(&decode_col)
+        };
+        let e2e_col = format!("{:>e2e_w$}", format_tps_triple(row.e2e_tps.as_ref()));
+        let ttft_col = format!("{:>ttft_w$}", format_ttft_triple(row.ttft_ms.as_ref()));
+        let gen_col = format_compact_tokens(row.generated_tokens());
+
+        if report.by_account {
+            let acct = row.account.as_deref().unwrap_or("-");
+            lines.push(format!(
+                "{}  {:<acct_w$}  {:>5}  {:>8}  {decode_styled}  {e2e_col}  {ttft_col}",
+                s.bold(&format!("{:<model_w$}", row.model)),
+                acct,
+                row.requests,
+                gen_col,
+            ));
+        } else {
+            lines.push(format!(
+                "{}  {:>5}  {:>8}  {decode_styled}  {e2e_col}  {ttft_col}",
+                s.bold(&format!("{:<model_w$}", row.model)),
+                row.requests,
+                gen_col,
+            ));
+        }
+    }
+
+    lines.join("\n")
+}
+
+fn print_stats_report_view(report: &StatsReport) {
+    let s = AnsiStyle::detect();
+    println!("{}", render_stats_report_view(report, &s));
+}
+
 fn build_http_client() -> Result<reqwest::Client, ProxyError> {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
@@ -2235,5 +2443,98 @@ mod tests {
         let only_main = select_display_items(&items, Some("main")).unwrap();
         assert_eq!(only_main.len(), 1);
         assert_eq!(only_main[0].email, "full@example.com");
+    }
+
+    #[test]
+    fn stats_cli_parses_filters_and_renders_tables() {
+        use agy_proxy::stats::StatsRow;
+
+        let parsed = Cli::try_parse_from([
+            "agy-proxy",
+            "stats",
+            "--since",
+            "24h",
+            "--model",
+            "neon",
+            "--account",
+            "0",
+            "--by-account",
+            "--json",
+        ])
+        .unwrap()
+        .command;
+        match parsed {
+            Command::Stats {
+                since,
+                model,
+                account,
+                by_account,
+                json,
+                ..
+            } => {
+                assert_eq!(since, "24h");
+                assert_eq!(model.as_deref(), Some("neon"));
+                assert_eq!(account.as_deref(), Some("0"));
+                assert!(by_account);
+                assert!(json);
+            }
+            other => panic!("expected Stats command, got {other:?}"),
+        }
+
+        let plain = AnsiStyle { color: false };
+        let report = StatsReport {
+            since: "24h".to_owned(),
+            since_unix: Some(1_700_000_000),
+            generated_at_unix: 1_700_086_400,
+            total_requests: 12,
+            total_generated_tokens: 48_000,
+            by_account: false,
+            rows: vec![StatsRow {
+                model: "gemini-4-neon-high".to_owned(),
+                account: None,
+                requests: 12,
+                streaming_requests: 12,
+                input_tokens: 10_000,
+                cached_tokens: 50_000,
+                output_tokens: 18_000,
+                thoughts_tokens: 30_000,
+                decode_tps: Some(MetricSummary {
+                    samples: 12,
+                    avg: 95.4,
+                    p50: 98.0,
+                    p95: 120.5,
+                }),
+                e2e_tps: Some(MetricSummary {
+                    samples: 12,
+                    avg: 64.2,
+                    p50: 66.0,
+                    p95: 80.1,
+                }),
+                ttft_ms: Some(MetricSummary {
+                    samples: 12,
+                    avg: 1_250.0,
+                    p50: 950.0,
+                    p95: 2_400.0,
+                }),
+                last_seen_unix: Some(1_700_086_000),
+            }],
+        };
+        let rendered = render_stats_report_view(&report, &plain);
+        assert!(rendered.contains("window=24h · reqs=12 · gen=48.0k tokens"));
+        assert!(rendered.contains("gemini-4-neon-high"));
+        assert!(rendered.contains("95.4 /  98.0 / 120.5"));
+        assert!(rendered.contains("1.25s /  950ms /  2.40s"));
+
+        let empty = StatsReport {
+            since: "1h".to_owned(),
+            since_unix: Some(1_700_082_800),
+            generated_at_unix: 1_700_086_400,
+            total_requests: 0,
+            total_generated_tokens: 0,
+            by_account: false,
+            rows: Vec::new(),
+        };
+        let empty_out = render_stats_report_view(&empty, &plain);
+        assert!(empty_out.contains("no generation TPS records matched (window=1h)"));
     }
 }

@@ -75,8 +75,15 @@ fn test_app_state(
     store: Arc<RwLock<AccountStore>>,
     control: ControlHandles,
 ) -> AppState {
+    let stats_store = Arc::new(agy_proxy::stats::StatsStore::for_state_path(
+        store
+            .try_read()
+            .expect("uncontended store in test_app_state")
+            .path(),
+    ));
     AppState {
         store,
+        stats: stats_store,
         watermarks: Arc::new(RwLock::new(ContextWatermarkCache::new())),
         session_affinity: Arc::new(RwLock::new(agy_proxy::proxy::SessionAffinityCache::new())),
         auto_refresh_lock: Arc::new(Mutex::new(())),
@@ -5258,4 +5265,237 @@ async fn command_review_requests_are_auto_approved_locally_by_default() {
     disabled_handle.abort();
     up_handle.abort();
     let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_file(agy_proxy::stats::resolve_stats_path(&tmp));
+}
+
+#[tokio::test]
+async fn records_streaming_and_non_streaming_tps_stats_and_serves_stats_api() {
+    use agy_proxy::stats::{StatsReport, resolve_stats_path};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "agy_proxy_tps_stats_test_{}.json",
+        uuid::Uuid::new_v4()
+    ));
+    let stats_file = resolve_stats_path(&tmp);
+
+    let (upstream_url, _log, up_handle) = start_mock_upstream(|call| async move {
+        if call.path_and_query.contains("streamGenerateContent") {
+            let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(4);
+            tokio::spawn(async move {
+                // Simulate TTFT prefill delay before the first thought chunk arrives.
+                tokio::time::sleep(Duration::from_millis(45)).await;
+                let first = json!({
+                    "response": {
+                        "candidates": [{"content": {"parts": [{"text": "step 1", "thought": true}]}}],
+                        "usageMetadata": {"promptTokenCount": 500, "cachedContentTokenCount": 200}
+                    }
+                });
+                let _ = tx
+                    .send(Ok(bytes::Bytes::from(format!("data: {first}\n\n"))))
+                    .await;
+
+                // Simulate decode duration before final output and usageMetadata.
+                tokio::time::sleep(Duration::from_millis(85)).await;
+                let final_chunk = json!({
+                    "response": {
+                        "candidates": [{"content": {"parts": [{"text": "done"}]}, "finishReason": "STOP"}],
+                        "usageMetadata": {
+                            "promptTokenCount": 500,
+                            "cachedContentTokenCount": 200,
+                            "candidatesTokenCount": 120,
+                            "thoughtsTokenCount": 80,
+                            "totalTokenCount": 700
+                        }
+                    }
+                });
+                let _ = tx
+                    .send(Ok(bytes::Bytes::from(format!("data: {final_chunk}\n\n"))))
+                    .await;
+            });
+
+            let stream = futures::stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|item| (item, rx))
+            });
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                http::header::CONTENT_TYPE,
+                "text/event-stream".parse().unwrap(),
+            );
+            let mut resp = Response::new(Body::from_stream(stream));
+            *resp.status_mut() = StatusCode::OK;
+            *resp.headers_mut() = headers;
+            return resp;
+        }
+
+        // Non-streaming generateContent with measurable total duration.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let payload = json!({
+            "response": {
+                "candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
+                "usageMetadata": {
+                    "promptTokenCount": 300,
+                    "cachedContentTokenCount": 100,
+                    "candidatesTokenCount": 50,
+                    "thoughtsTokenCount": 0,
+                    "totalTokenCount": 350
+                }
+            }
+        });
+        let mut resp = Response::new(Body::from(payload.to_string()));
+        *resp.status_mut() = StatusCode::OK;
+        resp.headers_mut().insert(
+            http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+        resp
+    })
+    .await;
+
+    let mut acc = make_account("speed@example.com", "tok-speed", "proj-speed");
+    acc.label = Some("fast".to_owned());
+    let (proxy_url, _store, proxy_handle) = start_proxy(upstream_url, vec![acc], tmp.clone()).await;
+    let client = loopback_client();
+
+    // 1. Streaming SSE generation records TTFT, decode_ms, decode_tps, and e2e_tps.
+    let sse_resp = client
+        .post(format!(
+            "{proxy_url}/v1internal:streamGenerateContent?alt=sse"
+        ))
+        .json(&json!({
+            "model": "gemini-4-neon-high",
+            "request": {
+                "contents": [{"role": "user", "parts": [{"text": "benchmark streaming"}]}]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let _sse_body = sse_resp.text().await.unwrap();
+
+    // 2. Non-streaming generation records e2e_tps without TTFT/decode_tps.
+    let non_stream_resp = client
+        .post(format!("{proxy_url}/v1internal:generateContent"))
+        .json(&json!({
+            "model": "claude-sonnet-5-5-high",
+            "request": {
+                "contents": [{"role": "user", "parts": [{"text": "benchmark non-streaming"}]}]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(non_stream_resp.status(), StatusCode::OK);
+    let _non_stream_body = non_stream_resp.text().await.unwrap();
+
+    // 3. Auto-approved review request must not append to stats.jsonl.
+    let review_resp = client
+        .post(format!("{proxy_url}/v1internal:generateContent"))
+        .json(&json!({
+            "model": "gemini-3.5-flash-lite",
+            "request": {
+                "systemInstruction": {"parts": [{"text": "You are a safety pre-filter overseeing an AI coding agent.\n## Decision procedure\n## Severity mapping"}]},
+                "contents": [{"role": "user", "parts": [{"text": "<STEP_1>ls</STEP_1>"}]}]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(review_resp.status(), StatusCode::OK);
+    let _ = review_resp.text().await.unwrap();
+
+    // Query aggregated `/_proxy/stats`.
+    let report: StatsReport = client
+        .get(format!("{proxy_url}/_proxy/stats?since=1h"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(report.since, "1h");
+    assert_eq!(report.total_requests, 2);
+    assert_eq!(report.total_generated_tokens, 250);
+    assert_eq!(report.rows.len(), 2);
+
+    let neon = report
+        .rows
+        .iter()
+        .find(|r| r.model == "gemini-4-neon-high")
+        .expect("neon row present");
+    assert_eq!(neon.requests, 1);
+    assert_eq!(neon.streaming_requests, 1);
+    assert_eq!(neon.input_tokens, 300);
+    assert_eq!(neon.cached_tokens, 200);
+    assert_eq!(neon.output_tokens, 120);
+    assert_eq!(neon.thoughts_tokens, 80);
+    let neon_ttft = neon.ttft_ms.as_ref().expect("streaming records TTFT");
+    assert!(
+        neon_ttft.avg >= 30.0,
+        "expected TTFT >= 30ms, got {}",
+        neon_ttft.avg
+    );
+    let neon_decode = neon
+        .decode_tps
+        .as_ref()
+        .expect("streaming records decode TPS");
+    assert!(
+        neon_decode.avg > 0.0 && neon_decode.avg < 10_000.0,
+        "unexpected decode TPS: {}",
+        neon_decode.avg
+    );
+    let neon_e2e = neon.e2e_tps.as_ref().expect("streaming records e2e TPS");
+    assert!(
+        neon_e2e.avg <= neon_decode.avg,
+        "e2e TPS ({}) must not exceed decode TPS ({})",
+        neon_e2e.avg,
+        neon_decode.avg
+    );
+
+    let claude = report
+        .rows
+        .iter()
+        .find(|r| r.model == "claude-sonnet-5-5-high")
+        .expect("claude row present");
+    assert_eq!(claude.requests, 1);
+    assert_eq!(claude.streaming_requests, 0);
+    assert!(claude.ttft_ms.is_none());
+    assert!(claude.decode_tps.is_none());
+    assert!(claude.e2e_tps.as_ref().is_some_and(|m| m.avg > 0.0));
+
+    // Query with `--account 0` index resolution, model substring, and `by_account=true`.
+    let filtered: StatsReport = client
+        .get(format!(
+            "{proxy_url}/_proxy/stats?account=0&model=neon&by_account=true"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(filtered.by_account);
+    assert_eq!(filtered.rows.len(), 1);
+    assert_eq!(filtered.rows[0].model, "gemini-4-neon-high");
+    assert_eq!(
+        filtered.rows[0].account.as_deref(),
+        Some("speed@example.com")
+    );
+
+    // Invalid `--since` returns HTTP 400.
+    let bad_since = client
+        .get(format!("{proxy_url}/_proxy/stats?since=not-a-duration"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_since.status(), StatusCode::BAD_REQUEST);
+
+    // JSONL file persisted on disk with exactly 2 records.
+    let raw_lines = std::fs::read_to_string(&stats_file).unwrap();
+    assert_eq!(raw_lines.lines().count(), 2);
+
+    proxy_handle.abort();
+    up_handle.abort();
+    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_file(&stats_file);
 }

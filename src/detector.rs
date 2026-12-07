@@ -807,6 +807,56 @@ pub fn extract_candidate_text(chunk: &Value) -> String {
     out
 }
 
+/// Returns true when a Gemini response chunk carries model-generated output
+/// (thought text, answer text, tool calls, executable code, inline media, or
+/// non-zero candidate/thought token counts) for TTFT and decode-window tracking.
+pub fn chunk_has_generated_output(chunk: &Value) -> bool {
+    let response = chunk.get("response").unwrap_or(chunk);
+    if let Some(candidates) = response.get("candidates").and_then(Value::as_array) {
+        for cand in candidates {
+            let Some(parts) = cand
+                .get("content")
+                .and_then(|c| c.get("parts"))
+                .and_then(Value::as_array)
+            else {
+                continue;
+            };
+            for part in parts {
+                if part
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| !t.is_empty())
+                {
+                    return true;
+                }
+                if part.get("functionCall").is_some()
+                    || part.get("function_call").is_some()
+                    || part.get("executableCode").is_some()
+                    || part.get("executable_code").is_some()
+                    || part.get("inlineData").is_some()
+                    || part.get("inline_data").is_some()
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some(um) = usage_metadata_of(chunk) {
+        let cands = um
+            .get("candidatesTokenCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let thoughts = um
+            .get("thoughtsTokenCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if cands > 0 || thoughts > 0 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Returns true when the response carries `promptFeedback.blockReason` or any candidate
 /// whose `finishReason` is a non-normal stop (anything other than `STOP` or `MAX_TOKENS`);
 /// such responses commonly omit `usageMetadata` and are relayed as-is.
@@ -2499,5 +2549,43 @@ mod tests {
         // Non-generation endpoints must never be intercepted.
         let non_gen = inspect_request("/v1internal:loadCodeAssist", &sir_body, 60_000);
         assert_eq!(non_gen.command_review, None);
+    }
+
+    #[test]
+    fn chunk_has_generated_output_detects_thoughts_text_tools_and_token_counts() {
+        assert!(chunk_has_generated_output(&json!({
+            "response": {
+                "candidates": [{"content": {"parts": [{"text": "thinking...", "thought": true}]}}]
+            }
+        })));
+        assert!(chunk_has_generated_output(&json!({
+            "response": {
+                "candidates": [{"content": {"parts": [{"text": "hello"}]}}]
+            }
+        })));
+        assert!(chunk_has_generated_output(&json!({
+            "response": {
+                "candidates": [{"content": {"parts": [{"functionCall": {"name": "read_file"}}]}}]
+            }
+        })));
+        assert!(chunk_has_generated_output(&json!({
+            "response": {
+                "usageMetadata": {"promptTokenCount": 500, "thoughtsTokenCount": 12}
+            }
+        })));
+
+        // Metadata-only or empty-text chunks do not count as generated output.
+        assert!(!chunk_has_generated_output(&json!({
+            "response": {
+                "candidates": [{"content": {"parts": [{"text": ""}]}}],
+                "usageMetadata": {"promptTokenCount": 500}
+            }
+        })));
+        assert!(!chunk_has_generated_output(&json!({
+            "response": {
+                "candidates": [{"finishReason": "STOP"}],
+                "usageMetadata": {"promptTokenCount": 500, "candidatesTokenCount": 0}
+            }
+        })));
     }
 }

@@ -12,7 +12,7 @@ Local fill-first multi-account pool manager for the Antigravity CLI (`agy`).
 ## What It Does
 
 - **Fill-first account pool routing with session affinity**: Routes new conversations to the highest-priority eligible account in your pool, keeps active multi-turn sessions pinned to their serving account to preserve server-side prompt caches across `promote` or cooldown recovery, and fails over cleanly when a quota group (`gemini`, `argon`, `3p`) enters cooldown.
-- **Multi-tier visibility**: Tracks per-account subscription tiers (`ULTRA`, `PRO`, `FREE`), advertised model catalogs, live quota buckets, and weekly API-equivalent USD / token breakdowns (`agy-proxy accounts`, `agy-proxy usage`).
+- **Multi-tier visibility**: Tracks per-account subscription tiers (`ULTRA`, `PRO`, `FREE`), advertised model catalogs, live quota buckets, weekly API-equivalent USD / token breakdowns, and per-model generation throughput / TTFT statistics (`agy-proxy accounts`, `agy-proxy usage`, `agy-proxy stats`).
 - **Context-loss protection**: Detects truncated prompt contexts and silent session resets before relaying streams, with peer corroboration so stale watermarks do not disable healthy accounts.
 - **Graceful reload & health probes**: Supports zero-drop restarts (`agy-proxy restart`), per-account long-context health checks (`agy-proxy test`), and optional 5-hour / weekly quota window warmups (`agy-proxy auto-refresh`).
 
@@ -42,11 +42,12 @@ Point the official `agy` CLI at the local listener:
 CLOUD_CODE_URL=http://127.0.0.1:18787 agy
 ```
 
-Inspect pool health, quotas, and weekly usage:
+Inspect pool health, quotas, weekly usage, and model TPS:
 
 ```bash
 agy-proxy accounts
 agy-proxy usage
+agy-proxy stats
 ```
 
 ## License
