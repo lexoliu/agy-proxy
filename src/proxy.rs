@@ -18,13 +18,13 @@ use tokio::sync::{Mutex, RwLock, watch};
 use crate::config::RuntimeConfig;
 use crate::detector::{
     ContextLossSource, ContextProfile, ContextWatermarkCache, QuotaScope, RequestInspection,
-    SseEventScanner, StreamVerdict, chunk_has_generated_output, classify_quota_scope,
-    evaluate_chunk_json, extract_antigravity_cli_user_agent, extract_available_models,
-    extract_candidate_text, extract_quota_buckets_from_summary, extract_usage_delta,
-    finalize_eof_verdict, inspect_request, is_account_disabled_http_error,
-    is_account_location_ineligible_http_error, is_account_verification_http_error,
-    is_authoritative_catalog_request, is_disabled_model_entry, is_model_not_found_http_error,
-    is_quota_http_error, normalize_model_id, parse_quota_cooldown,
+    SseEventScanner, StreamVerdict, chunk_has_generated_output, evaluate_chunk_json,
+    extract_antigravity_cli_user_agent, extract_available_models, extract_candidate_text,
+    extract_quota_buckets_from_summary, extract_usage_delta, finalize_eof_verdict, inspect_request,
+    is_account_disabled_http_error, is_account_location_ineligible_http_error,
+    is_account_verification_http_error, is_authoritative_catalog_request, is_disabled_model_entry,
+    is_model_not_found_http_error, is_quota_http_error, normalize_model_id, parse_quota_cooldown,
+    resolve_in_band_quota_cooldown,
 };
 use crate::error::{ProxyError, format_reqwest_error};
 use crate::oauth::refresh_access_token;
@@ -1396,8 +1396,17 @@ async fn execute_passthrough_loop(
                         loc_bytes,
                     )));
                 }
+                let all_quota_only = fail.all_quota_only && !had_uncorroborated_watermark;
+                tracing::warn!(
+                    path = %ctx.path_and_query,
+                    model = ?routing_model,
+                    all_quota_only,
+                    all_unsupported = fail.all_unsupported,
+                    summary = %fail.summary,
+                    "no eligible account available; returning exhaustion response"
+                );
                 return Ok(PassthroughOutcome::Respond(build_exhausted_response(
-                    fail.all_quota_only && !had_uncorroborated_watermark,
+                    all_quota_only,
                     fail.all_unsupported,
                     routing_model.as_deref(),
                     &fail.summary,
@@ -1585,6 +1594,7 @@ async fn execute_passthrough_loop(
                 handle_quota_hit(
                     &ctx.state,
                     &snap.email,
+                    &ctx.path_and_query,
                     ctx.inspection.model.as_deref(),
                     scope,
                     cooldown,
@@ -1667,22 +1677,25 @@ async fn execute_passthrough_loop(
                     }
                     return Ok(PassthroughOutcome::Respond(response));
                 }
-                Ok(SseOutcome::QuotaError { cooldown, reason }) => {
+                Ok(SseOutcome::QuotaError {
+                    cooldown,
+                    explicit_delay,
+                    reason,
+                }) => {
                     ctx.clear_outage();
-                    let scope = classify_quota_scope(&reason, ctx.inspection.model.as_deref());
-                    // When the in-band frame omitted an explicit retry delay, prefer
-                    // the account's cached bucket reset over the generic fallback.
-                    let cooldown = if cooldown == ctx.state.config.default_quota_cooldown {
-                        snap.cached_reset_for_model(ctx.inspection.model.as_deref(), now)
-                            .filter(|&ts| ts > now)
-                            .map(|ts| Duration::from_secs(ts - now))
-                            .unwrap_or(cooldown)
-                    } else {
-                        cooldown
-                    };
+                    let now = now_unix();
+                    let (cooldown, scope) = resolve_in_band_quota_cooldown(
+                        &reason,
+                        cooldown,
+                        explicit_delay,
+                        now,
+                        ctx.inspection.model.as_deref(),
+                        snap.cached_reset_for_model(ctx.inspection.model.as_deref(), now),
+                    );
                     handle_quota_hit(
                         &ctx.state,
                         &snap.email,
+                        &ctx.path_and_query,
                         ctx.inspection.model.as_deref(),
                         scope,
                         cooldown,
@@ -1968,21 +1981,24 @@ async fn execute_passthrough_loop(
                             continue;
                         }
                     }
-                    StreamVerdict::InBandQuotaError { cooldown, reason } => {
-                        let scope = classify_quota_scope(&reason, ctx.inspection.model.as_deref());
-                        // When the in-band error omitted an explicit retry delay,
-                        // prefer the cached bucket reset over the generic fallback.
-                        let cooldown = if cooldown == ctx.state.config.default_quota_cooldown {
-                            snap.cached_reset_for_model(ctx.inspection.model.as_deref(), now)
-                                .filter(|&ts| ts > now)
-                                .map(|ts| Duration::from_secs(ts - now))
-                                .unwrap_or(cooldown)
-                        } else {
-                            cooldown
-                        };
+                    StreamVerdict::InBandQuotaError {
+                        cooldown,
+                        explicit_delay,
+                        reason,
+                    } => {
+                        let now = now_unix();
+                        let (cooldown, scope) = resolve_in_band_quota_cooldown(
+                            &reason,
+                            cooldown,
+                            explicit_delay,
+                            now,
+                            ctx.inspection.model.as_deref(),
+                            snap.cached_reset_for_model(ctx.inspection.model.as_deref(), now),
+                        );
                         handle_quota_hit(
                             &ctx.state,
                             &snap.email,
+                            &ctx.path_and_query,
                             ctx.inspection.model.as_deref(),
                             scope,
                             cooldown,
@@ -2089,6 +2105,7 @@ async fn execute_passthrough_loop(
             handle_quota_hit(
                 &ctx.state,
                 &snap.email,
+                &ctx.path_and_query,
                 ctx.inspection.model.as_deref(),
                 scope,
                 cooldown,
@@ -2260,16 +2277,44 @@ async fn persist_usage(
     }
 }
 
+/// Minimum same-account retries for transient rate-limit 429s when retries are enabled.
+pub(crate) const MIN_TRANSIENT_429_RETRIES: u32 = 3;
+/// Cap on exponential same-account 429 retry backoff before jitter.
+const MAX_SAME_ACCOUNT_429_BACKOFF: Duration = Duration::from_secs(8);
+
+/// Returns the effective same-account retry limit for `QuotaScope::Transient` (respecting 0).
+pub(crate) fn transient_429_retry_limit(configured: u32) -> u32 {
+    if configured == 0 {
+        0
+    } else {
+        configured.max(MIN_TRANSIENT_429_RETRIES)
+    }
+}
+
+/// Computes exponential jittered backoff for the `attempt`-th (1-based) same-account 429 retry.
+pub(crate) fn same_account_429_retry_wait(base: Duration, attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1).min(4);
+    let step = base
+        .saturating_mul(1u32 << shift)
+        .min(MAX_SAME_ACCOUNT_429_BACKOFF);
+    jitter_duration(step)
+}
+
 async fn record_quota_cooldown(
     state: &AppState,
     email: &str,
+    path: &str,
     model: Option<&str>,
     scope: QuotaScope,
     cooldown: Duration,
     reason: String,
 ) {
+    if scope == QuotaScope::Transient {
+        return;
+    }
     tracing::warn!(
         account = %email,
+        %path,
         model = ?model,
         ?scope,
         cooldown_secs = cooldown.as_secs(),
@@ -2280,6 +2325,7 @@ async fn record_quota_cooldown(
         let mut store = state.store.write().await;
         let now = now_unix();
         match scope {
+            QuotaScope::Transient => {}
             QuotaScope::Model => {
                 if let Some(m) = model {
                     store.mark_model_cooldown(email, m, cooldown, reason, now);
@@ -2303,6 +2349,7 @@ async fn record_quota_cooldown(
 async fn handle_quota_hit(
     state: &AppState,
     email: &str,
+    path: &str,
     model: Option<&str>,
     scope: QuotaScope,
     cooldown: Duration,
@@ -2312,25 +2359,46 @@ async fn handle_quota_hit(
 ) {
     // A hard group exhaustion ("Individual quota reached") cannot clear on a
     // same-account retry, so it skips the anti-probe backoff and fails over at once.
-    if !matches!(scope, QuotaScope::Group(_)) {
+    let max_retries = match scope {
+        QuotaScope::Group(_) => 0,
+        QuotaScope::Transient => transient_429_retry_limit(state.config.same_account_429_retries),
+        QuotaScope::Model | QuotaScope::Global => state.config.same_account_429_retries,
+    };
+    if max_retries > 0 {
         let retries = same_account_429_counts.entry(email.to_owned()).or_insert(0);
-        if *retries < state.config.same_account_429_retries {
+        if *retries < max_retries {
             *retries += 1;
-            let wait = jitter_duration(state.config.same_account_429_backoff);
+            let wait = same_account_429_retry_wait(state.config.same_account_429_backoff, *retries);
             tracing::info!(
                 account = %email,
+                %path,
                 model = ?model,
+                ?scope,
                 retry = *retries,
+                max_retries,
                 wait_ms = wait.as_millis(),
                 %reason,
                 "received 429; retrying same account after jittered backoff before switching (anti-probe)"
             );
-            tokio::time::sleep(wait).await;
+            if !wait.is_zero() {
+                tokio::time::sleep(wait).await;
+            }
             return;
         }
     }
 
-    record_quota_cooldown(state, email, model, scope, cooldown, reason).await;
+    if scope == QuotaScope::Transient {
+        tracing::warn!(
+            account = %email,
+            %path,
+            model = ?model,
+            ?scope,
+            %reason,
+            "transient 429 persisted after same-account retries; failing over without recording account cooldown"
+        );
+    } else {
+        record_quota_cooldown(state, email, path, model, scope, cooldown, reason).await;
+    }
     excluded.insert(email.to_owned());
     sleep_jitter(state.config.failover_jitter).await;
 }
@@ -2436,6 +2504,7 @@ enum SseOutcome {
     WatermarkConsensusRelay(Response),
     QuotaError {
         cooldown: Duration,
+        explicit_delay: bool,
         reason: String,
     },
     ContextLoss {
@@ -2499,8 +2568,16 @@ async fn handle_sse_stream(
                 inspection.context_profile.as_ref(),
                 default_quota_cooldown,
             ) {
-                StreamVerdict::InBandQuotaError { cooldown, reason } => {
-                    return Ok(SseOutcome::QuotaError { cooldown, reason });
+                StreamVerdict::InBandQuotaError {
+                    cooldown,
+                    explicit_delay,
+                    reason,
+                } => {
+                    return Ok(SseOutcome::QuotaError {
+                        cooldown,
+                        explicit_delay,
+                        reason,
+                    });
                 }
                 StreamVerdict::ContextLoss {
                     source,
@@ -2590,8 +2667,16 @@ async fn handle_sse_stream(
             inspection.context_profile.as_ref(),
             default_quota_cooldown,
         ) {
-            StreamVerdict::InBandQuotaError { cooldown, reason } => {
-                return Ok(SseOutcome::QuotaError { cooldown, reason });
+            StreamVerdict::InBandQuotaError {
+                cooldown,
+                explicit_delay,
+                reason,
+            } => {
+                return Ok(SseOutcome::QuotaError {
+                    cooldown,
+                    explicit_delay,
+                    reason,
+                });
             }
             StreamVerdict::ContextLoss {
                 source,
@@ -2679,9 +2764,15 @@ async fn handle_sse_stream(
             observed_prompt_tokens,
             detail,
         }),
-        StreamVerdict::InBandQuotaError { cooldown, reason } => {
-            Ok(SseOutcome::QuotaError { cooldown, reason })
-        }
+        StreamVerdict::InBandQuotaError {
+            cooldown,
+            explicit_delay,
+            reason,
+        } => Ok(SseOutcome::QuotaError {
+            cooldown,
+            explicit_delay,
+            reason,
+        }),
         StreamVerdict::Healthy | StreamVerdict::NeedMore => {
             if let Some(delta) = last_usage {
                 let timing = RequestTiming::streaming(started_at, first_token_at, Instant::now());

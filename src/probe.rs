@@ -16,16 +16,16 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::config::RuntimeConfig;
 use crate::detector::{
-    QuotaScope, SseEventScanner, classify_quota_scope, evaluate_chunk_json,
-    extract_antigravity_cli_user_agent, extract_available_models, extract_candidate_text,
-    extract_first_https_url, extract_quota_buckets_from_summary, extract_usage_delta,
-    finalize_eof_verdict, inspect_request, is_account_disabled_http_error,
-    is_account_verification_http_error, is_authoritative_catalog_request,
-    is_location_ineligible_text, is_model_not_found_http_error, is_quota_http_error,
-    parse_quota_cooldown,
+    QuotaScope, SseEventScanner, evaluate_chunk_json, extract_antigravity_cli_user_agent,
+    extract_available_models, extract_candidate_text, extract_first_https_url,
+    extract_quota_buckets_from_summary, extract_usage_delta, finalize_eof_verdict, inspect_request,
+    is_account_disabled_http_error, is_account_verification_http_error,
+    is_authoritative_catalog_request, is_location_ineligible_text, is_model_not_found_http_error,
+    is_quota_http_error, parse_quota_cooldown, resolve_in_band_quota_cooldown,
 };
 use crate::error::{ProxyError, format_reqwest_error};
 use crate::oauth::refresh_access_token;
+use crate::proxy::{same_account_429_retry_wait, transient_429_retry_limit};
 use crate::replay::{
     extract_current_tier_from_load_code_assist, extract_location_ineligible_from_load_code_assist,
     extract_project_from_load_code_assist, extract_verification_required_from_load_code_assist,
@@ -444,6 +444,8 @@ async fn post_quota_endpoint(
 ) -> Result<(StatusCode, Bytes), ProxyError> {
     let target_url = format!("{}{path}", config.upstream_base.trim_end_matches('/'));
     let mut force_refresh = false;
+    let mut transient_retries = 0u32;
+    let max_transient_retries = transient_429_retry_limit(config.same_account_429_retries);
     loop {
         let snap = {
             let s = store.read().await;
@@ -464,7 +466,37 @@ async fn post_quota_endpoint(
             continue;
         }
         let status = resp.status();
+        let resp_headers = resp.headers().clone();
         let bytes = resp.bytes().await?;
+        if is_quota_http_error(status, &bytes) && transient_retries < max_transient_retries {
+            let now = now_unix();
+            let (_, scope, reason) = parse_quota_cooldown(
+                &resp_headers,
+                &bytes,
+                config.default_quota_cooldown,
+                now,
+                None,
+                None,
+            );
+            if scope == QuotaScope::Transient {
+                transient_retries += 1;
+                let wait =
+                    same_account_429_retry_wait(config.same_account_429_backoff, transient_retries);
+                tracing::info!(
+                    account = %email,
+                    %path,
+                    retry = transient_retries,
+                    max_retries = max_transient_retries,
+                    wait_ms = wait.as_millis(),
+                    %reason,
+                    "quota refresh received transient 429; retrying same account after jittered backoff"
+                );
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
+                continue;
+            }
+        }
         return Ok((status, bytes));
     }
 }
@@ -792,6 +824,7 @@ async fn run_single_probe(
         let (status_after, snapshot) = {
             let mut s = store.write().await;
             match scope {
+                QuotaScope::Transient => {}
                 QuotaScope::Model => {
                     s.mark_model_cooldown(&snap.email, &model, cooldown, reason.clone(), now)
                 }
@@ -802,7 +835,8 @@ async fn run_single_probe(
                     s.mark_global_cooldown(&snap.email, cooldown, reason.clone(), now)
                 }
             }
-            let snapshot = allow_disk_save.then(|| s.snapshot_for_save());
+            let snapshot =
+                (allow_disk_save && scope != QuotaScope::Transient).then(|| s.snapshot_for_save());
             (status_of(&s, &snap.email, now), snapshot)
         };
         if let Some(snapshot) = snapshot {
@@ -1380,9 +1414,12 @@ async fn run_single_warmup_attempt(
     }
 
     if let Some((cooldown, scope, reason)) = tele.quota_hit {
-        let snapshot = {
+        let snapshot = if scope == QuotaScope::Transient {
+            None
+        } else {
             let mut s = store.write().await;
             match scope {
+                QuotaScope::Transient => {}
                 QuotaScope::Model => {
                     s.mark_model_cooldown(email, model, cooldown, reason.clone(), now)
                 }
@@ -1568,7 +1605,9 @@ async fn handle_pinned_passthrough(
         s.snapshot_for_target(&state.email)?
     };
     let mut force_refresh = false;
-    let resp = loop {
+    let mut transient_retries = 0u32;
+    let max_transient_retries = transient_429_retry_limit(state.config.same_account_429_retries);
+    let (status, resp_headers, body_bytes) = loop {
         let token = ensure_token(&state, &snap, force_refresh).await?;
         let out_headers = filter_request_headers(&req_headers, &token);
         let out_body = prepare_body_for_account(&forward_body, &snap.project_id);
@@ -1590,13 +1629,45 @@ async fn handle_pinned_passthrough(
             force_refresh = true;
             continue;
         }
-        break r;
+        let st = r.status();
+        let hdrs = r.headers().clone();
+        let bytes = r.bytes().await?;
+        if is_quota_http_error(st, &bytes) && transient_retries < max_transient_retries {
+            let now = now_unix();
+            let (_, scope, reason) = parse_quota_cooldown(
+                &hdrs,
+                &bytes,
+                state.config.default_quota_cooldown,
+                now,
+                insp.model.as_deref(),
+                snap.cached_reset_for_model(insp.model.as_deref(), now),
+            );
+            if scope == QuotaScope::Transient {
+                transient_retries += 1;
+                let wait = same_account_429_retry_wait(
+                    state.config.same_account_429_backoff,
+                    transient_retries,
+                );
+                tracing::info!(
+                    account = %state.email,
+                    path = %path_and_query,
+                    model = ?insp.model,
+                    retry = transient_retries,
+                    max_retries = max_transient_retries,
+                    wait_ms = wait.as_millis(),
+                    %reason,
+                    "probe received transient 429; retrying same account after jittered backoff"
+                );
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
+                continue;
+            }
+        }
+        break (st, hdrs, bytes);
     };
 
-    let status = resp.status();
-    let resp_headers = resp.headers().clone();
     let headers_out = filter_response_headers(&resp_headers);
-    let body_bytes = resp.bytes().await?;
 
     if let Some(ban_reason) = is_account_disabled_http_error(status, &body_bytes) {
         state.telemetry.lock().await.banned_reason = Some(ban_reason);
@@ -1694,13 +1765,17 @@ async fn handle_pinned_passthrough(
                     {
                         tele.context_loss_detail = Some(detail);
                     }
-                    crate::detector::StreamVerdict::InBandQuotaError { cooldown, reason } => {
+                    crate::detector::StreamVerdict::InBandQuotaError {
+                        cooldown,
+                        explicit_delay,
+                        reason,
+                    } => {
                         tele.quota_hit = Some(resolve_in_band_quota(
                             &snap,
                             insp.model.as_deref(),
                             cooldown,
+                            explicit_delay,
                             reason,
-                            state.config.default_quota_cooldown,
                         ));
                         saw_in_band_quota = true;
                     }
@@ -1729,15 +1804,18 @@ async fn handle_pinned_passthrough(
                 tele.observed_prompt_tokens = Some(d.prompt_tokens);
                 tele.cached_tokens = Some(d.cached_tokens);
             }
-            if let crate::detector::StreamVerdict::InBandQuotaError { cooldown, reason } =
-                evaluate_chunk_json(&val, None, state.config.default_quota_cooldown)
+            if let crate::detector::StreamVerdict::InBandQuotaError {
+                cooldown,
+                explicit_delay,
+                reason,
+            } = evaluate_chunk_json(&val, None, state.config.default_quota_cooldown)
             {
                 tele.quota_hit = Some(resolve_in_band_quota(
                     &snap,
                     insp.model.as_deref(),
                     cooldown,
+                    explicit_delay,
                     reason,
-                    state.config.default_quota_cooldown,
                 ));
                 saw_in_band_quota = true;
             }
@@ -1932,25 +2010,24 @@ async fn ensure_account_token(
     Ok(tok)
 }
 
-/// Classifies an in-band quota error's scope and resolves its cooldown, preferring
-/// the account's cached bucket reset when upstream omitted an explicit retry delay
-/// (i.e. the verdict fell back to the configured default).
+/// Classifies an in-band quota error's scope and resolves its cooldown, only
+/// falling back to the account's cached bucket reset for `QuotaScope::Group(_)`.
 fn resolve_in_band_quota(
     snap: &AccountSnapshot,
     model: Option<&str>,
     cooldown: Duration,
+    explicit_delay: bool,
     reason: String,
-    default_cooldown: Duration,
 ) -> (Duration, QuotaScope, String) {
-    let scope = classify_quota_scope(&reason, model);
     let now = now_unix();
-    let cooldown = if cooldown == default_cooldown {
-        snap.cached_reset_for_model(model, now)
-            .map(|ts| Duration::from_secs(ts.saturating_sub(now)))
-            .unwrap_or(cooldown)
-    } else {
-        cooldown
-    };
+    let (cooldown, scope) = resolve_in_band_quota_cooldown(
+        &reason,
+        cooldown,
+        explicit_delay,
+        now,
+        model,
+        snap.cached_reset_for_model(model, now),
+    );
     (cooldown, scope, reason)
 }
 

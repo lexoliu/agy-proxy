@@ -5499,3 +5499,198 @@ async fn records_streaming_and_non_streaming_tps_stats_and_serves_stats_api() {
     let _ = std::fs::remove_file(&tmp);
     let _ = std::fs::remove_file(&stats_file);
 }
+
+#[tokio::test]
+async fn transient_resource_exhausted_retries_and_fails_over_without_global_cooldown() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = std::env::temp_dir().join(format!("agy_proxy_test_{}.json", uuid::Uuid::new_v4()));
+    let now = agy_proxy::store::now_unix();
+    let ultra_lca_hits = Arc::new(AtomicUsize::new(0));
+    let ultra_lca_hits_cb = Arc::clone(&ultra_lca_hits);
+
+    let (upstream_url, log, up_handle) = start_mock_upstream(move |call| {
+        let hits = Arc::clone(&ultra_lca_hits_cb);
+        async move {
+            if call.path_and_query.contains("loadCodeAssist") {
+                if call.auth.as_deref() == Some("Bearer tok-ultra") {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let err = json!({
+                        "error": {
+                            "code": 429,
+                            "message": "Resource has been exhausted (e.g. check quota).",
+                            "status": "RESOURCE_EXHAUSTED"
+                        }
+                    });
+                    let mut resp = Response::new(Body::from(err.to_string()));
+                    *resp.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+                    return resp;
+                }
+                return Response::new(Body::from(
+                    json!({"cloudaicompanionProject": "proj-free"}).to_string(),
+                ));
+            }
+            make_sse_response(&[json!({
+                "response": {
+                    "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "NEON_OK"}]}}],
+                    "usageMetadata": {"promptTokenCount": 500, "candidatesTokenCount": 4, "totalTokenCount": 504}
+                }
+            })])
+        }
+    })
+    .await;
+
+    let mut ultra = make_account("ultra@gmail.com", "tok-ultra", "proj-ultra");
+    ultra.available_models = Some(
+        ["gemini-4-neon-high"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+    );
+    ultra.quota_buckets = vec![
+        agy_proxy::store::QuotaBucket {
+            bucket_id: "gemini-5h".to_owned(),
+            group_name: "Gemini".to_owned(),
+            remaining_fraction: 0.97,
+            reset_at_unix: Some(now + 15_000),
+            updated_at_unix: now,
+        },
+        agy_proxy::store::QuotaBucket {
+            bucket_id: "gemini-weekly".to_owned(),
+            group_name: "Gemini".to_owned(),
+            remaining_fraction: 0.67,
+            reset_at_unix: Some(now + 115_000),
+            updated_at_unix: now,
+        },
+    ];
+    let mut free = make_account("free@gmail.com", "tok-free", "proj-free");
+    free.available_models = Some(
+        ["gemini-4-hydrogen-high"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+    );
+
+    let (proxy_url, store, proxy_handle) =
+        start_proxy(upstream_url, vec![ultra, free], tmp.clone()).await;
+
+    let client = loopback_client();
+    // 1. Model-less loadCodeAssist hits persistent generic 429 on Ultra:
+    //    retries 3 times on Ultra (4 total hits), then fails over to Free without
+    //    putting Ultra into GLOBAL_COOLDOWN.
+    let resp = client
+        .post(format!("{proxy_url}/v1internal:loadCodeAssist"))
+        .json(&json!({"metadata": {"ideType": "ANTIGRAVITY"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(ultra_lca_hits.load(Ordering::SeqCst), 4);
+    {
+        let s = store.read().await;
+        assert!(
+            s.accounts()[0].global_cooldown.is_none(),
+            "model-less transient 429 must not set GLOBAL_COOLDOWN: {:?}",
+            s.accounts()[0].global_cooldown
+        );
+    }
+
+    // 2. Subsequent Ultra-only generation request immediately succeeds on Ultra.
+    let gen_resp = client
+        .post(format!(
+            "{proxy_url}/v1internal:streamGenerateContent?alt=sse"
+        ))
+        .json(&json!({
+            "project": "proj-ultra",
+            "model": "gemini-4-neon-high",
+            "request": {"contents": [{"role": "user", "parts": [{"text": "hello"}]}]}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gen_resp.status(), StatusCode::OK);
+    let body = gen_resp.text().await.unwrap();
+    assert!(body.contains("NEON_OK"));
+
+    let calls = log.calls.lock().await;
+    assert_eq!(
+        calls.last().and_then(|c| c.auth.as_deref()),
+        Some("Bearer tok-ultra")
+    );
+
+    proxy_handle.abort();
+    up_handle.abort();
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[tokio::test]
+async fn transient_resource_exhausted_recovers_on_third_same_account_attempt() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = std::env::temp_dir().join(format!("agy_proxy_test_{}.json", uuid::Uuid::new_v4()));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_cb = Arc::clone(&hits);
+
+    let (upstream_url, log, up_handle) = start_mock_upstream(move |call| {
+        let hits = Arc::clone(&hits_cb);
+        async move {
+            assert_eq!(call.auth.as_deref(), Some("Bearer tok-a"));
+            let n = hits.fetch_add(1, Ordering::SeqCst);
+            if n < 2 {
+                let err = json!({
+                    "error": {
+                        "code": 429,
+                        "message": "Resource has been exhausted (e.g. check quota).",
+                        "status": "RESOURCE_EXHAUSTED"
+                    }
+                });
+                let mut resp = Response::new(Body::from(err.to_string()));
+                *resp.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+                return resp;
+            }
+            make_sse_response(&[json!({
+                "response": {
+                    "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "RECOVERED"}]}}],
+                    "usageMetadata": {"promptTokenCount": 500, "candidatesTokenCount": 4, "totalTokenCount": 504}
+                }
+            })])
+        }
+    })
+    .await;
+
+    let (proxy_url, store, proxy_handle) = start_proxy(
+        upstream_url,
+        vec![
+            make_account("a@gmail.com", "tok-a", "proj-a"),
+            make_account("b@gmail.com", "tok-b", "proj-b"),
+        ],
+        tmp.clone(),
+    )
+    .await;
+
+    let resp = loopback_client()
+        .post(format!(
+            "{proxy_url}/v1internal:streamGenerateContent?alt=sse"
+        ))
+        .json(&json!({
+            "project": "proj-a",
+            "model": "gemini-4-neon-high",
+            "request": {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("RECOVERED"));
+    assert_eq!(log.calls.lock().await.len(), 3);
+    {
+        let s = store.read().await;
+        assert!(s.accounts()[0].global_cooldown.is_none());
+        assert!(s.accounts()[0].model_cooldowns.is_empty());
+    }
+
+    proxy_handle.abort();
+    up_handle.abort();
+    let _ = std::fs::remove_file(&tmp);
+}

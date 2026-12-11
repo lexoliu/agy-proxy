@@ -1045,9 +1045,11 @@ impl AccountRecord {
     }
 
     /// Returns the earliest future cached bucket reset for the quota group serving
-    /// `model` (`"gemini"` when `model` is `None`), honoring the Argon tier fallback.
+    /// `model`, honoring the Argon tier fallback. Returns `None` when `model` is
+    /// `None` so model-less RPCs never borrow a `gemini` bucket's reset timestamp.
     pub fn cached_reset_for_model(&self, model: Option<&str>, now: u64) -> Option<u64> {
-        self.cached_group_reset_at(model.map(model_quota_group).unwrap_or("gemini"), now)
+        let model = model?;
+        self.cached_group_reset_at(model_quota_group(model), now)
     }
 
     /// Evaluates API-USD and token capacity reports for every weekly quota bucket on this account.
@@ -1274,13 +1276,11 @@ impl AccountSnapshot {
     }
 
     /// Returns the earliest future cached bucket reset for the quota group serving
-    /// `model` (`"gemini"` when `model` is `None`), honoring the Argon tier fallback.
+    /// `model`, honoring the Argon tier fallback. Returns `None` when `model` is
+    /// `None` so model-less RPCs never borrow a `gemini` bucket's reset timestamp.
     pub fn cached_reset_for_model(&self, model: Option<&str>, now: u64) -> Option<u64> {
-        cached_group_reset_in(
-            &self.quota_buckets,
-            model.map(model_quota_group).unwrap_or("gemini"),
-            now,
-        )
+        let model = model?;
+        cached_group_reset_in(&self.quota_buckets, model_quota_group(model), now)
     }
 }
 
@@ -2105,9 +2105,10 @@ impl AccountStore {
     }
 
     /// Updates observed upstream quota buckets, sets each group's cooldown to the
-    /// authoritative furthest `reset_at` among its currently exhausted buckets, and
-    /// clears group cooldowns (plus stale per-model cooldowns on reset) once every
-    /// bucket in a group reports remaining quota again.
+    /// authoritative furthest `reset_at` among its currently exhausted buckets, clears
+    /// group cooldowns (plus stale per-model cooldowns on reset) once every bucket in
+    /// a group reports remaining quota again, and clears stale untyped `global_cooldown`
+    /// once a non-empty live quota summary establishes authoritative per-group state.
     pub fn update_quota_buckets(&mut self, email: &str, buckets: Vec<QuotaBucket>, now: u64) {
         let Some(acc) = self.find_mut(email) else {
             return;
@@ -2189,6 +2190,14 @@ impl AccountStore {
             })
         {
             acc.group_cooldowns.remove("argon");
+        }
+        if !buckets.is_empty()
+            && acc
+                .global_cooldown
+                .as_ref()
+                .is_some_and(|c| c.cause.is_none())
+        {
+            acc.global_cooldown = None;
         }
         sync_weekly_usage_with_buckets(&mut acc.weekly_usage, &buckets, now);
         acc.quota_buckets = buckets;
@@ -4899,6 +4908,85 @@ mod tests {
         assert_eq!(
             store.select_for_model_catalog(&empty, now).unwrap().email,
             "ultra@example.com"
+        );
+    }
+
+    #[test]
+    fn cached_reset_for_model_none_returns_none_and_quota_refresh_clears_untyped_global_cooldown() {
+        let now = 1_700_000_000u64;
+        let mut store = AccountStore::new(
+            PathBuf::from("/tmp/unused.json"),
+            vec![dummy_account("ultra@example.com")],
+        );
+        store.update_quota_buckets(
+            "ultra@example.com",
+            vec![
+                quota_bucket("gemini-5h", 0.97, Some(now + 15_000), now),
+                quota_bucket("gemini-weekly", 0.67, Some(now + 100_000), now),
+                quota_bucket("3p-weekly", 1.0, None, now),
+            ],
+            now,
+        );
+
+        // Model-less lookup must never borrow a gemini bucket reset timestamp.
+        assert_eq!(store.accounts()[0].cached_reset_for_model(None, now), None);
+        let snap = store.snapshot_for_target("ultra@example.com").unwrap();
+        assert_eq!(snap.cached_reset_for_model(None, now), None);
+        assert_eq!(
+            snap.cached_reset_for_model(Some("gemini-4-neon-high"), now),
+            Some(now + 15_000)
+        );
+
+        // Stale untyped global_cooldown is cleared when a live quota refresh updates buckets;
+        // exhausted groups get authoritative group_cooldowns while healthy groups recover.
+        store.mark_global_cooldown(
+            "ultra@example.com",
+            Duration::from_secs(100_000),
+            "Resource has been exhausted (e.g. check quota).".to_owned(),
+            now,
+        );
+        assert!(!store.is_account_eligible("ultra@example.com", Some("claude-opus-5-5-high"), now));
+
+        store.update_quota_buckets(
+            "ultra@example.com",
+            vec![
+                quota_bucket("gemini-weekly", 0.0, Some(now + 90_000), now + 5),
+                quota_bucket("gemini-5h", 1.0, Some(now + 18_000), now + 5),
+                quota_bucket("3p-weekly", 1.0, None, now + 5),
+            ],
+            now + 5,
+        );
+        assert!(store.accounts()[0].global_cooldown.is_none());
+        assert!(!store.is_account_eligible(
+            "ultra@example.com",
+            Some("gemini-4-neon-high"),
+            now + 5
+        ));
+        assert!(store.is_account_eligible(
+            "ultra@example.com",
+            Some("claude-opus-5-5-high"),
+            now + 5
+        ));
+
+        // Typed LocationUnavailable global cooldown is preserved by update_quota_buckets alone
+        // (cleared explicitly via clear_location_cooldown).
+        store.mark_location_cooldown(
+            "ultra@example.com",
+            Duration::from_secs(300),
+            "HTTP 403 location unavailable".to_owned(),
+            now + 10,
+        );
+        store.update_quota_buckets(
+            "ultra@example.com",
+            vec![quota_bucket("gemini-5h", 1.0, Some(now + 18_000), now + 15)],
+            now + 15,
+        );
+        assert_eq!(
+            store.accounts()[0]
+                .global_cooldown
+                .as_ref()
+                .and_then(|c| c.cause),
+            Some(CooldownCause::LocationUnavailable)
         );
     }
 }
