@@ -52,9 +52,15 @@ pub struct RequestInspection {
     pub context_profile: Option<ContextProfile>,
 }
 
-/// Scope of a quota exhaustion cooldown.
+/// Scope of a quota or rate-limit response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuotaScope {
+    /// Transient rate limit or model-less RPC 429 (e.g. generic
+    /// `"Resource has been exhausted (e.g. check quota)."` without a reset delay,
+    /// `"Resets in 0s."`, or non-model RPC 429): retry on the same account with
+    /// exponential jittered backoff, then fail over per-request without persisting
+    /// an account or model cooldown.
+    Transient,
     Model,
     Group(&'static str),
     Global,
@@ -116,7 +122,11 @@ pub enum StreamVerdict {
         detail: String,
     },
     /// Upstream emitted an in-band quota/rate-limit JSON error frame.
-    InBandQuotaError { cooldown: Duration, reason: String },
+    InBandQuotaError {
+        cooldown: Duration,
+        explicit_delay: bool,
+        reason: String,
+    },
 }
 
 /// Extracts model name, endpoint kind, and context expectation from a request.
@@ -683,8 +693,8 @@ pub fn evaluate_chunk_json(
     let response = chunk.get("response").unwrap_or(chunk);
     if let Some(err) = chunk.get("error").or_else(|| response.get("error")) {
         if is_quota_or_capacity_error(StatusCode::OK, err) {
-            let cooldown =
-                extract_retry_delay_from_json(err, now_unix()).unwrap_or(default_quota_cooldown);
+            let explicit = extract_retry_delay_from_json(err, now_unix());
+            let cooldown = explicit.unwrap_or(default_quota_cooldown);
             let msg = err
                 .get("message")
                 .and_then(|v| v.as_str())
@@ -692,6 +702,7 @@ pub fn evaluate_chunk_json(
                 .to_owned();
             return StreamVerdict::InBandQuotaError {
                 cooldown,
+                explicit_delay: explicit.is_some(),
                 reason: msg,
             };
         }
@@ -1205,8 +1216,9 @@ fn is_quota_or_capacity_error(status: StatusCode, err: &Value) -> bool {
 ///
 /// Duration precedence: JSON error metadata (`retryDelay`, `quotaResetDelay`,
 /// `quotaResetTimeStamp`, `Resets in ...`) is most authoritative. For group-scoped
-/// exhaustion the cached per-group reset is preferred over a short generic `Retry-After`;
-/// otherwise `Retry-After` wins, then the cached reset, then `fallback`.
+/// exhaustion (`QuotaScope::Group`), the cached per-group reset is preferred over a
+/// short generic `Retry-After`. For `Model`, `Global`, and `Transient` scopes,
+/// cached bucket resets are never borrowed — only `Retry-After` or `fallback` applies.
 pub fn parse_quota_cooldown(
     headers: &HeaderMap,
     body: &[u8],
@@ -1239,16 +1251,14 @@ pub fn parse_quota_cooldown(
     };
 
     let Ok(val) = serde_json::from_slice::<Value>(body) else {
-        let scope = model
-            .map(|_| QuotaScope::Model)
-            .unwrap_or(QuotaScope::Global);
+        let scope = if model.is_some() {
+            QuotaScope::Model
+        } else {
+            QuotaScope::Transient
+        };
         return match header_delay {
             Some((dur, reason)) => (dur, scope, reason),
-            None => (
-                cached_delay().unwrap_or(fallback),
-                scope,
-                "HTTP 429".to_owned(),
-            ),
+            None => (fallback, scope, "HTTP 429".to_owned()),
         };
     };
     let err = val.get("error").unwrap_or(&val);
@@ -1258,15 +1268,17 @@ pub fn parse_quota_cooldown(
         .unwrap_or("RESOURCE_EXHAUSTED")
         .to_owned();
 
-    let scope = classify_quota_scope(&msg, model);
-    if let Some(d) = extract_retry_delay_from_json(err, now) {
+    let json_delay = extract_retry_delay_from_json(err, now);
+    let header_dur = header_delay.map(|(d, _)| d);
+    let scope =
+        classify_quota_scope_with_delay(&msg, model, json_delay.is_some() || header_dur.is_some());
+    if let Some(d) = json_delay {
         return (d, scope, msg);
     }
-    let header_dur = header_delay.map(|(d, _)| d);
     let dur = if matches!(scope, QuotaScope::Group(_)) {
         cached_delay().or(header_dur).unwrap_or(fallback)
     } else {
-        header_dur.or_else(cached_delay).unwrap_or(fallback)
+        header_dur.unwrap_or(fallback)
     };
     (dur, scope, msg)
 }
@@ -1285,20 +1297,54 @@ pub fn parse_in_band_quota_error(
         .and_then(|v| v.as_str())
         .unwrap_or("RESOURCE_EXHAUSTED")
         .to_owned();
-    let scope = classify_quota_scope(&msg, model);
-    let dur = extract_retry_delay_from_json(err, now)
-        .or_else(|| {
-            cached_reset_unix
-                .filter(|&ts| ts > now)
-                .map(|ts| Duration::from_secs(ts - now))
-        })
-        .unwrap_or(fallback);
+    let json_delay = extract_retry_delay_from_json(err, now);
+    let (dur, scope) = resolve_in_band_quota_cooldown(
+        &msg,
+        json_delay.unwrap_or(fallback),
+        json_delay.is_some(),
+        now,
+        model,
+        cached_reset_unix,
+    );
     (dur, scope, msg)
 }
 
-/// Classifies a quota error message into `Model` (`"on this model"`), `Group`
-/// (`"Individual quota reached"` mapped via `model_quota_group`), or `Global`.
+/// Resolves cooldown duration and scope for an in-band quota error frame, only
+/// falling back to `cached_reset_unix` for `QuotaScope::Group(_)`.
+pub fn resolve_in_band_quota_cooldown(
+    reason: &str,
+    cooldown: Duration,
+    explicit_delay: bool,
+    now: u64,
+    model: Option<&str>,
+    cached_reset_unix: Option<u64>,
+) -> (Duration, QuotaScope) {
+    let scope = classify_quota_scope_with_delay(reason, model, explicit_delay);
+    let dur = if explicit_delay {
+        cooldown
+    } else if matches!(scope, QuotaScope::Group(_)) {
+        cached_reset_unix
+            .filter(|&ts| ts > now)
+            .map(|ts| Duration::from_secs(ts - now))
+            .unwrap_or(cooldown)
+    } else {
+        cooldown
+    };
+    (dur, scope)
+}
+
+/// Classifies a quota/rate-limit error message into `Group`, `Global`, `Model`, or `Transient`.
 pub fn classify_quota_scope(msg: &str, model: Option<&str>) -> QuotaScope {
+    classify_quota_scope_with_delay(msg, model, false)
+}
+
+/// Classifies a quota/rate-limit error message, taking whether upstream provided an
+/// explicit positive reset delay or `Retry-After` into account.
+pub fn classify_quota_scope_with_delay(
+    msg: &str,
+    model: Option<&str>,
+    has_explicit_delay: bool,
+) -> QuotaScope {
     let lower = msg.to_ascii_lowercase();
     if lower.contains("individual quota reached")
         || (lower.contains("quota reached") && !lower.contains("on this model"))
@@ -1308,11 +1354,43 @@ pub fn classify_quota_scope(msg: &str, model: Option<&str>) -> QuotaScope {
             None => QuotaScope::Global,
         };
     }
-    if model.is_some() {
-        QuotaScope::Model
-    } else {
-        QuotaScope::Global
+    if model.is_none() {
+        return QuotaScope::Transient;
     }
+    if has_zero_reset_token(msg) || (!has_explicit_delay && is_generic_transient_rate_limit(msg)) {
+        return QuotaScope::Transient;
+    }
+    QuotaScope::Model
+}
+
+fn is_generic_transient_rate_limit(msg: &str) -> bool {
+    let lower = msg.trim().to_ascii_lowercase();
+    if lower.contains("quota reached")
+        || lower.contains("exhausted your capacity")
+        || lower.contains("model_capacity_exhausted")
+    {
+        return false;
+    }
+    lower.contains("resource has been exhausted")
+        || lower.contains("transient")
+        || lower == "resource_exhausted"
+        || lower == "http 429"
+}
+
+fn has_zero_reset_token(msg: &str) -> bool {
+    for marker in ["Resets in ", "reset after ", "retry after "] {
+        if let Some(idx) = msg.find(marker) {
+            let tail = &msg[idx + marker.len()..];
+            let token = tail
+                .split(|c: char| c.is_whitespace() || c == '.' || c == ',')
+                .next()
+                .unwrap_or_default();
+            if parse_duration_secs(token) == Some(0.0) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn extract_retry_delay_from_json(err: &Value, now: u64) -> Option<Duration> {
@@ -1510,6 +1588,14 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 
 /// Parses composite Go-style duration tokens like `5d19h`, `139h22m49s`, `4m12s`, `26s`, or `1.5s`.
 pub fn parse_duration_token(raw: &str) -> Option<Duration> {
+    let total_secs = parse_duration_secs(raw)?;
+    if total_secs <= 0.0 {
+        return None;
+    }
+    Some(Duration::from_secs(total_secs.ceil() as u64))
+}
+
+fn parse_duration_secs(raw: &str) -> Option<f64> {
     let s = raw.trim();
     if s.is_empty() {
         return None;
@@ -1538,10 +1624,10 @@ pub fn parse_duration_token(raw: &str) -> Option<Duration> {
         matched = true;
     }
 
-    if !matched || num_start.is_some() || total_secs <= 0.0 {
+    if !matched || num_start.is_some() || total_secs < 0.0 {
         return None;
     }
-    Some(Duration::from_secs(total_secs.ceil() as u64))
+    Some(total_secs)
 }
 
 /// Incremental SSE `data:` frame parser tolerant of arbitrary TCP chunk boundaries.
@@ -2587,5 +2673,83 @@ mod tests {
                 "usageMetadata": {"promptTokenCount": 500, "candidatesTokenCount": 0}
             }
         })));
+    }
+
+    #[test]
+    fn transient_429_and_non_group_scopes_never_borrow_cached_bucket_reset() {
+        let empty = HeaderMap::new();
+        let now = 1_000u64;
+        let cached_reset = Some(now + 15_000);
+        let fallback = Duration::from_secs(60);
+
+        // Model-less generic "Resource has been exhausted (e.g. check quota)." -> Transient + fallback.
+        let generic = br#"{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}"#;
+        let (dur, scope, _) =
+            parse_quota_cooldown(&empty, generic, fallback, now, None, cached_reset);
+        assert_eq!(scope, QuotaScope::Transient);
+        assert_eq!(dur, fallback);
+
+        // Model-bearing generic "Resource has been exhausted (e.g. check quota)." without delay -> Transient + fallback.
+        let (dur_m, scope_m, _) = parse_quota_cooldown(
+            &empty,
+            generic,
+            fallback,
+            now,
+            Some("gemini-4-neon-high"),
+            cached_reset,
+        );
+        assert_eq!(scope_m, QuotaScope::Transient);
+        assert_eq!(dur_m, fallback);
+
+        // Explicit "Resets in 0s." capacity blip -> Transient + fallback (never 4h cached reset).
+        let zero_reset = br#"{"error":{"code":429,"message":"You have exhausted your capacity on this model. Resets in 0s.","status":"RESOURCE_EXHAUSTED"}}"#;
+        let (dur_zero, scope_zero, _) = parse_quota_cooldown(
+            &empty,
+            zero_reset,
+            fallback,
+            now,
+            Some("gemini-4-neon-high"),
+            cached_reset,
+        );
+        assert_eq!(scope_zero, QuotaScope::Transient);
+        assert_eq!(dur_zero, fallback);
+
+        // Model capacity error omitting a delay falls back to default cooldown, never cached bucket reset.
+        let model_no_delay = br#"{"error":{"code":429,"message":"You have exhausted your capacity on this model.","status":"RESOURCE_EXHAUSTED"}}"#;
+        let (dur_model, scope_model, _) = parse_quota_cooldown(
+            &empty,
+            model_no_delay,
+            fallback,
+            now,
+            Some("gemini-4-neon-high"),
+            cached_reset,
+        );
+        assert_eq!(scope_model, QuotaScope::Model);
+        assert_eq!(dur_model, fallback);
+
+        // Explicit group quota exhaustion still borrows cached group reset when inline reset is omitted.
+        let group_no_delay = br#"{"error":{"code":429,"message":"Individual quota reached.","status":"RESOURCE_EXHAUSTED"}}"#;
+        let (dur_grp, scope_grp, _) = parse_quota_cooldown(
+            &empty,
+            group_no_delay,
+            fallback,
+            now,
+            Some("gemini-4-neon-high"),
+            cached_reset,
+        );
+        assert_eq!(scope_grp, QuotaScope::Group("gemini"));
+        assert_eq!(dur_grp, Duration::from_secs(15_000));
+
+        // In-band resolver mirrors the same scoping rule.
+        let (ib_dur, ib_scope) = resolve_in_band_quota_cooldown(
+            "Resource has been exhausted (e.g. check quota).",
+            fallback,
+            false,
+            now,
+            Some("gemini-4-neon-high"),
+            cached_reset,
+        );
+        assert_eq!(ib_scope, QuotaScope::Transient);
+        assert_eq!(ib_dur, fallback);
     }
 }
