@@ -1420,14 +1420,16 @@ async fn refresh_endpoint_queries_upstream_directly_with_cli_fingerprint_and_upd
 
     let expected_ua = agy_proxy::probe::default_client_user_agent();
     let calls = log.calls.lock().await.clone();
-    assert_eq!(calls.len(), 4);
+    assert_eq!(calls.len(), 6);
     for call in &calls {
         assert_eq!(call.user_agent.as_deref(), Some(expected_ua.as_str()));
         assert_eq!(call.content_type.as_deref(), Some("application/json"));
         let body_json: Value = serde_json::from_slice(&call.body).unwrap();
         if call.path_and_query.contains("loadCodeAssist") {
             assert_eq!(body_json, json!({"metadata": {"ideType": "ANTIGRAVITY"}}));
-        } else if call.path_and_query.contains("retrieveUserQuotaSummary") {
+        } else if call.path_and_query.contains("retrieveUserQuotaSummary")
+            || call.path_and_query.contains("fetchAvailableModels")
+        {
             let expected_proj = if call.auth.as_deref() == Some("Bearer tok-a") {
                 "proj-a-live"
             } else {
@@ -2078,7 +2080,7 @@ else:
         .unwrap();
     assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
 
-    // 3. Enable auto-refresh via control API; verify persistence to disk.
+    // 3. Enable auto-refresh via control API; verify defaults include both gemini and 3p.
     let enable_resp = client
         .post(format!("http://{addr}/_proxy/auto-refresh"))
         .json(&json!({ "enabled": true }))
@@ -2088,11 +2090,19 @@ else:
     assert_eq!(enable_resp.status(), StatusCode::OK);
     let enable_json: Value = enable_resp.json().await.unwrap();
     assert_eq!(enable_json["config"]["enabled"], true);
-    assert_eq!(enable_json["config"]["groups"], json!(["gemini"]));
+    assert_eq!(enable_json["config"]["groups"], json!(["gemini", "3p"]));
     assert_eq!(
         enable_json["config"]["gemini_model"],
         agy_proxy::store::DEFAULT_GEMINI_WARMUP_MODEL
     );
+    // Restrict to gemini for steps 4-5 so the single-group warmup assertion stays isolated.
+    let gemini_only_resp = client
+        .post(format!("http://{addr}/_proxy/auto-refresh"))
+        .json(&json!({ "groups": ["gemini"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gemini_only_resp.status(), StatusCode::OK);
     // Turning it on does NOT spawn any background timer by itself!
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert!(warmed_tokens.lock().await.is_empty());
@@ -2151,7 +2161,7 @@ else:
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert_eq!(warmed_tokens.lock().await.len(), 1);
 
-    // 6. Runtime switch to `3p` with custom model + manual `/_proxy/auto-refresh/now` warms `3p-5h`.
+    // 6. Runtime switch to `3p` with custom model + manual `/_proxy/auto-refresh/now` warms `3p-weekly`.
     let now_resp = client
         .post(format!("http://{addr}/_proxy/auto-refresh/now"))
         .json(&json!({
@@ -2184,8 +2194,13 @@ else:
             .contains_key("gemini")
     );
     assert!(
-        reloaded.accounts()[1]
+        !reloaded.accounts()[1]
             .five_hour_window_until
+            .contains_key("3p")
+    );
+    assert!(
+        reloaded.accounts()[1]
+            .weekly_window_until
             .contains_key("3p")
     );
 
@@ -3267,7 +3282,7 @@ async fn refresh_reuses_captured_cli_user_agent_and_ignores_ide_user_agent() {
     assert_eq!(payload["refresh_warnings"].as_array().unwrap().len(), 0);
 
     let calls = log.calls.lock().await.clone();
-    assert_eq!(calls.len(), 2);
+    assert_eq!(calls.len(), 3);
     for call in &calls {
         assert_eq!(call.user_agent.as_deref(), Some(live_cli_ua));
     }
@@ -5692,5 +5707,339 @@ async fn transient_resource_exhausted_recovers_on_third_same_account_attempt() {
 
     proxy_handle.abort();
     up_handle.abort();
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[tokio::test]
+async fn refresh_quotas_updates_stale_catalog_and_3p_auto_refresh_tracks_weekly_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "agy_proxy_3p_weekly_catalog_{}.json",
+        uuid::Uuid::new_v4()
+    ));
+    let mock_agy =
+        std::env::temp_dir().join(format!("agy_mock_3p_weekly_{}.py", uuid::Uuid::new_v4()));
+    std::fs::write(
+        &mock_agy,
+        r#"#!/usr/bin/env python3
+import json, os, sys, urllib.request
+args = sys.argv[1:]
+base = os.environ["CLOUD_CODE_URL"].rstrip("/")
+model = args[args.index("--model") + 1]
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+payload = json.dumps({
+    "project": "proj-ignored",
+    "model": model,
+    "request": {
+        "contents": [{"role": "user", "parts": [{"text": "Reply with OK."}]}]
+    },
+}).encode()
+req = urllib.request.Request(
+    base + "/v1internal:streamGenerateContent?alt=sse",
+    data=payload,
+    headers={"Content-Type": "application/json"},
+)
+with opener.open(req, timeout=10) as r:
+    r.read()
+print("OK")
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let warmed_calls = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let warmed_cb = Arc::clone(&warmed_calls);
+    let now = agy_proxy::store::now_unix();
+    let (upstream_url, _log, up_handle) = start_mock_upstream(move |call| {
+        let warmed = Arc::clone(&warmed_cb);
+        async move {
+            let auth = call.auth.clone().unwrap_or_default();
+            if call.path_and_query.contains("loadCodeAssist") {
+                return Response::new(Body::from(
+                    r#"{"cloudaicompanionProject":"proj-ok","currentTier":{"id":"free-tier"},"paidTier":{"id":"g1-ultra-tier"}}"#,
+                ));
+            }
+            if call.path_and_query.contains("fetchAvailableModels") {
+                return Response::new(Body::from(
+                    json!({
+                        "agentModelSorts": [{
+                            "displayName": "Recommended",
+                            "groups": [{
+                                "modelIds": ["gemini-4-hydrogen-low", "claude-sonnet-5-5-low"]
+                            }]
+                        }],
+                        "models": {
+                            "gemini-4-hydrogen-low": {"displayName": "Gemini 4 Hydrogen (Low)"},
+                            "claude-sonnet-5-5-low": {"displayName": "Claude Sonnet 5.5 (Low)"}
+                        }
+                    })
+                    .to_string(),
+                ));
+            }
+            if call.path_and_query.contains("retrieveUserQuotaSummary") {
+                if auth == "Bearer tok-primary" {
+                    return Response::new(Body::from(
+                        json!({
+                            "groups": [
+                                {
+                                    "displayName": "Gemini Models",
+                                    "buckets": [
+                                        {"bucketId": "gemini-weekly", "remainingFraction": 0.6, "resetTime": "2099-01-07T00:00:00Z"},
+                                        {"bucketId": "gemini-5h", "remainingFraction": 0.8, "resetTime": "2099-01-01T05:00:00Z"}
+                                    ]
+                                },
+                                {
+                                    "displayName": "Claude and GPT models",
+                                    "buckets": [
+                                        {"bucketId": "3p-weekly", "remainingFraction": 0.92, "resetTime": "2099-01-07T00:00:00Z"},
+                                        {"bucketId": "3p-5h", "remainingFraction": 1.0}
+                                    ]
+                                }
+                            ]
+                        })
+                        .to_string(),
+                    ));
+                }
+                let stale_warmed = warmed
+                    .lock()
+                    .await
+                    .iter()
+                    .any(|(a, m)| a == "Bearer tok-stale" && agy_proxy::store::model_quota_group(m) == "3p");
+                let tp_weekly = if stale_warmed {
+                    json!({"bucketId": "3p-weekly", "remainingFraction": 0.99, "resetTime": "2099-01-07T00:00:00Z"})
+                } else {
+                    json!({"bucketId": "3p-weekly", "remainingFraction": 1.0})
+                };
+                return Response::new(Body::from(
+                    json!({
+                        "groups": [
+                            {
+                                "displayName": "Gemini Models",
+                                "buckets": [
+                                    {"bucketId": "gemini-weekly", "remainingFraction": 0.0, "resetTime": "2099-01-07T00:00:00Z"},
+                                    {"bucketId": "gemini-5h", "remainingFraction": 1.0, "resetTime": "2099-01-01T05:00:00Z"}
+                                ]
+                            },
+                            {
+                                "displayName": "Claude and GPT models",
+                                "buckets": [
+                                    tp_weekly,
+                                    {"bucketId": "3p-5h", "remainingFraction": 1.0}
+                                ]
+                            }
+                        ]
+                    })
+                    .to_string(),
+                ));
+            }
+            if call.path_and_query.contains("streamGenerateContent") {
+                let parsed: Value = serde_json::from_slice(&call.body).unwrap_or(Value::Null);
+                let model = parsed
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                if auth != "Bearer tok-primary" {
+                    warmed.lock().await.push((auth, model));
+                }
+                return make_sse_response(&[json!({
+                    "response": {
+                        "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "OK"}]}}],
+                        "usageMetadata": {"promptTokenCount": 40, "candidatesTokenCount": 2, "totalTokenCount": 42}
+                    }
+                })]);
+            }
+            Response::new(Body::from("{}"))
+        }
+    })
+    .await;
+
+    // Primary account: active 3p-weekly + idle 3p-5h -> must NOT be warmed for 3p.
+    let mut primary = make_account("primary@gmail.com", "tok-primary", "proj-p");
+    primary.account_tier = Some("free-tier+g1-ultra-tier".to_owned());
+    primary.available_models = Some(
+        ["gemini-4-hydrogen-low", "claude-sonnet-5-5-low"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+    );
+    // Secondary account: same ULTRA tier, gemini-weekly exhausted, idle 3p-weekly, but
+    // stale cached catalog lacking any enabled Claude models.
+    let mut stale = make_account("stale@gmail.com", "tok-stale", "proj-s");
+    stale.account_tier = Some("free-tier+g1-ultra-tier".to_owned());
+    stale.available_models = Some(
+        ["gemini-4-hydrogen-low"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+    );
+    stale.catalog_response = Some(json!({
+        "models": {
+            "gemini-4-hydrogen-low": {"displayName": "Gemini 4 Hydrogen (Low)"},
+            "claude-sonnet-5-5-disabled": {"displayName": "Claude Sonnet 5.5", "disabled": true}
+        }
+    }));
+
+    let mut store_init = AccountStore::new(tmp.clone(), vec![primary, stale]);
+    store_init
+        .update_auto_refresh(Some(true), None, None, None)
+        .unwrap();
+    store_init.update_quota_buckets(
+        "primary@gmail.com",
+        vec![
+            agy_proxy::store::QuotaBucket {
+                bucket_id: "gemini-weekly".to_owned(),
+                group_name: "Gemini Models".to_owned(),
+                remaining_fraction: 0.6,
+                reset_at_unix: Some(now + 400_000),
+                updated_at_unix: now,
+            },
+            agy_proxy::store::QuotaBucket {
+                bucket_id: "gemini-5h".to_owned(),
+                group_name: "Gemini Models".to_owned(),
+                remaining_fraction: 0.8,
+                reset_at_unix: Some(now + 10_000),
+                updated_at_unix: now,
+            },
+            agy_proxy::store::QuotaBucket {
+                bucket_id: "3p-weekly".to_owned(),
+                group_name: "Claude and GPT models".to_owned(),
+                remaining_fraction: 0.92,
+                reset_at_unix: Some(now + 550_000),
+                updated_at_unix: now,
+            },
+            agy_proxy::store::QuotaBucket {
+                bucket_id: "3p-5h".to_owned(),
+                group_name: "Claude and GPT models".to_owned(),
+                remaining_fraction: 1.0,
+                reset_at_unix: None,
+                updated_at_unix: now,
+            },
+        ],
+        now,
+    );
+    store_init.update_quota_buckets(
+        "stale@gmail.com",
+        vec![
+            agy_proxy::store::QuotaBucket {
+                bucket_id: "gemini-weekly".to_owned(),
+                group_name: "Gemini Models".to_owned(),
+                remaining_fraction: 0.0,
+                reset_at_unix: Some(now + 20_000),
+                updated_at_unix: now,
+            },
+            agy_proxy::store::QuotaBucket {
+                bucket_id: "3p-weekly".to_owned(),
+                group_name: "Claude and GPT models".to_owned(),
+                remaining_fraction: 1.0,
+                reset_at_unix: None,
+                updated_at_unix: now,
+            },
+            agy_proxy::store::QuotaBucket {
+                bucket_id: "3p-5h".to_owned(),
+                group_name: "Claude and GPT models".to_owned(),
+                remaining_fraction: 1.0,
+                reset_at_unix: None,
+                updated_at_unix: now,
+            },
+        ],
+        now,
+    );
+    store_init.save().await.unwrap();
+
+    let store = Arc::new(RwLock::new(store_init));
+    let state = test_app_state(
+        upstream_url,
+        mock_agy.to_string_lossy().into_owned(),
+        Arc::clone(&store),
+        ControlHandles::default(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(state)).await;
+    });
+
+    let client = loopback_client();
+
+    // Refresh quotas must fetch authoritative per-account catalogs in parallel so stale
+    // Claude availability heals even when the tier string did not change.
+    let refresh_resp = client
+        .post(format!("http://{addr}/_proxy/accounts/refresh"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refresh_resp.status(), StatusCode::OK);
+
+    let status_json: Value = client
+        .get(format!("http://{addr}/_proxy/auto-refresh"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let windows = status_json["windows"].as_array().unwrap();
+    let primary_3p = windows
+        .iter()
+        .find(|w| w["email"] == "primary@gmail.com" && w["group"] == "3p")
+        .unwrap();
+    assert_eq!(primary_3p["window"]["state"], "active");
+    let stale_3p = windows
+        .iter()
+        .find(|w| w["email"] == "stale@gmail.com" && w["group"] == "3p")
+        .unwrap();
+    assert_eq!(stale_3p["model"], "claude-sonnet-5-5-low");
+    assert_eq!(stale_3p["window"]["state"], "needs_refresh");
+
+    // A real Gemini request on primary@gmail.com warms ONLY stale@gmail.com's 3p-weekly window.
+    let gen_resp = client
+        .post(format!(
+            "http://{addr}/v1internal:streamGenerateContent?alt=sse"
+        ))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::to_vec(&json!({
+                "project": "proj-p",
+                "model": "gemini-4-hydrogen-low",
+                "request": { "contents": [{"role": "user", "parts": [{"text": "hello"}]}] }
+            }))
+            .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gen_resp.status(), StatusCode::OK);
+    let _ = gen_resp.text().await.unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if store.read().await.accounts()[1]
+            .weekly_window_until
+            .contains_key("3p")
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for stale@gmail.com 3p-weekly auto-refresh"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let warmed = warmed_calls.lock().await;
+    assert_eq!(warmed.len(), 1);
+    assert_eq!(warmed[0].0, "Bearer tok-stale");
+    assert_eq!(warmed[0].1, "claude-sonnet-5-5-low");
+    assert!(
+        !store.read().await.accounts()[1]
+            .five_hour_window_until
+            .contains_key("3p")
+    );
+
+    server_handle.abort();
+    up_handle.abort();
+    let _ = std::fs::remove_file(&mock_agy);
     let _ = std::fs::remove_file(&tmp);
 }

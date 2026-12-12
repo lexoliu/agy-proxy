@@ -300,22 +300,22 @@ pub enum Command {
 
 #[derive(Debug, Subcommand)]
 pub enum AutoRefreshAction {
-    /// Enable on-request automatic 5-hour quota refresh (optionally updating groups/models).
+    /// Enable on-request automatic quota window refresh (optionally updating groups/models).
     On {
         /// Quota groups to refresh: `gemini`, `3p`, `all`, or comma-separated (e.g. `gemini,3p`).
         #[arg(long)]
         groups: Option<String>,
 
-        /// Minimal model used when starting a `gemini-5h` window.
+        /// Minimal model used when starting a `gemini` (5-hour / weekly) window.
         #[arg(long)]
         gemini_model: Option<String>,
 
-        /// Minimal model used when starting a `3p-5h` window.
+        /// Minimal model used when starting a `3p-weekly` window.
         #[arg(long = "3p-model")]
         third_party_model: Option<String>,
     },
 
-    /// Disable automatic 5-hour quota refresh.
+    /// Disable automatic quota window refresh.
     Off,
 
     /// Update auto-refresh groups or warmup models without changing enabled state.
@@ -324,19 +324,19 @@ pub enum AutoRefreshAction {
         #[arg(long)]
         groups: Option<String>,
 
-        /// Minimal model used when starting a `gemini-5h` window.
+        /// Minimal model used when starting a `gemini` (5-hour / weekly) window.
         #[arg(long)]
         gemini_model: Option<String>,
 
-        /// Minimal model used when starting a `3p-5h` window.
+        /// Minimal model used when starting a `3p-weekly` window.
         #[arg(long = "3p-model")]
         third_party_model: Option<String>,
     },
 
-    /// Show current 5-hour auto-refresh settings and per-account window status.
+    /// Show current auto-refresh settings and per-account window status.
     Status,
 
-    /// Manually run one 5-hour warmup pass now for all currently idle eligible accounts.
+    /// Manually run one warmup pass now for all currently idle eligible accounts.
     Now {
         /// Optional one-shot group override (`gemini`, `3p`, `all`, or comma-separated).
         #[arg(long)]
