@@ -31,7 +31,10 @@ use crate::replay::{
     extract_project_from_load_code_assist, extract_verification_required_from_load_code_assist,
     filter_request_headers, filter_response_headers, prepare_body_for_account,
 };
-use crate::store::{AccountSnapshot, AccountStore, DisableKind, FiveHourWindowState, now_unix};
+use crate::store::{
+    AccountSnapshot, AccountStore, DisableKind, FiveHourWindowState, auto_refresh_tracks_five_hour,
+    now_unix,
+};
 
 /// Sizes concurrent direct upstream quota refreshes to the host's available parallelism.
 fn quota_refresh_concurrency() -> usize {
@@ -99,6 +102,7 @@ const DEFAULT_CLI_VERSION: &str = "1.5.16";
 const DEFAULT_CLI_CL: &str = "1028571191";
 const LOAD_CODE_ASSIST_PATH: &str = "/v1internal:loadCodeAssist";
 const RETRIEVE_USER_QUOTA_SUMMARY_PATH: &str = "/v1internal:retrieveUserQuotaSummary";
+const FETCH_AVAILABLE_MODELS_PATH: &str = "/v1internal:fetchAvailableModels";
 const LOAD_CODE_ASSIST_BODY: &[u8] = br#"{"metadata":{"ideType":"ANTIGRAVITY"}}"#;
 /// Hard deadline on `agy -p` warmup: `60s` `--print-timeout` plus `30s` startup/OAuth slack.
 const WARMUP_SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(90);
@@ -251,9 +255,10 @@ pub fn default_client_user_agent() -> String {
     )
 }
 
-/// Refreshes upstream quota buckets, project IDs, account tiers, and verification/ban
-/// status for all configured accounts by calling `loadCodeAssist` and
-/// `retrieveUserQuotaSummary` directly with the Antigravity CLI client fingerprint.
+/// Refreshes upstream quota buckets, authoritative model catalogs, project IDs, account
+/// tiers, and verification/ban status for all configured accounts by calling
+/// `loadCodeAssist`, `retrieveUserQuotaSummary`, and `fetchAvailableModels` directly
+/// with the Antigravity CLI client fingerprint.
 pub async fn refresh_all_quotas(
     store: Arc<RwLock<AccountStore>>,
     http: reqwest::Client,
@@ -376,20 +381,31 @@ async fn refresh_single_account_quota(
         }
     }
 
-    let quota_req_body = serde_json::to_vec(&json!({ "project": project_id }))
+    let project_req_body = serde_json::to_vec(&json!({ "project": project_id }))
         .map(Bytes::from)
         .map_err(|e| format!("{email}: failed encoding quota request: {e}"))?;
-    let (quota_status, quota_body) = post_quota_endpoint(
-        &store,
-        &http,
-        config,
-        email,
-        &user_agent,
-        RETRIEVE_USER_QUOTA_SUMMARY_PATH,
-        quota_req_body,
-    )
-    .await
-    .map_err(|e| format!("{email}: retrieveUserQuotaSummary failed: {e}"))?;
+    let (quota_res, catalog_res) = tokio::join!(
+        post_quota_endpoint(
+            &store,
+            &http,
+            config,
+            email,
+            &user_agent,
+            RETRIEVE_USER_QUOTA_SUMMARY_PATH,
+            project_req_body.clone(),
+        ),
+        post_quota_endpoint(
+            &store,
+            &http,
+            config,
+            email,
+            &user_agent,
+            FETCH_AVAILABLE_MODELS_PATH,
+            project_req_body,
+        ),
+    );
+    let (quota_status, quota_body) =
+        quota_res.map_err(|e| format!("{email}: retrieveUserQuotaSummary failed: {e}"))?;
 
     if let Some(ban_reason) = is_account_disabled_http_error(quota_status, &quota_body) {
         let mut s = store.write().await;
@@ -426,8 +442,36 @@ async fn refresh_single_account_quota(
             "{email}: retrieveUserQuotaSummary response contained no quota groups"
         ));
     };
+    let fresh_catalog = match catalog_res {
+        Ok((catalog_status, catalog_body)) if catalog_status.is_success() => {
+            extract_available_models(&catalog_body).map(|models| {
+                let raw_catalog = serde_json::from_slice::<Value>(&catalog_body).ok();
+                (models, raw_catalog)
+            })
+        }
+        Ok((catalog_status, catalog_body)) => {
+            tracing::warn!(
+                account = %email,
+                status = %catalog_status,
+                body = %summarize_error_body(&catalog_body),
+                "fetchAvailableModels returned non-success during quota refresh; keeping cached model catalog"
+            );
+            None
+        }
+        Err(err) => {
+            tracing::warn!(
+                account = %email,
+                error = %err,
+                "fetchAvailableModels failed during quota refresh; keeping cached model catalog"
+            );
+            None
+        }
+    };
     let mut s = store.write().await;
     s.update_quota_buckets(email, buckets, now);
+    if let Some((models, raw_catalog)) = fresh_catalog {
+        s.update_model_catalog(email, models, raw_catalog, true);
+    }
     s.clear_verification_required(email);
     s.clear_location_cooldown(email);
     Ok(())
@@ -1499,15 +1543,22 @@ async fn run_single_warmup_attempt(
             .iter()
             .find(|a| a.email.eq_ignore_ascii_case(email))
             .and_then(|a| {
+                let tracks_5h = auto_refresh_tracks_five_hour(group);
                 let bucket_5h = format!("{group}-5h");
                 let bucket_weekly = format!("{group}-weekly");
                 [
-                    a.five_hour_window_until.get(group).copied(),
+                    tracks_5h
+                        .then(|| a.five_hour_window_until.get(group).copied())
+                        .flatten(),
                     a.weekly_window_until.get(group).copied(),
-                    a.quota_buckets
-                        .iter()
-                        .find(|b| b.bucket_id == bucket_5h)
-                        .and_then(|b| b.reset_at_unix),
+                    tracks_5h
+                        .then(|| {
+                            a.quota_buckets
+                                .iter()
+                                .find(|b| b.bucket_id == bucket_5h)
+                                .and_then(|b| b.reset_at_unix)
+                        })
+                        .flatten(),
                     a.quota_buckets
                         .iter()
                         .find(|b| b.bucket_id == bucket_weekly)

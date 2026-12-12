@@ -50,7 +50,14 @@ pub struct AutoRefreshConfig {
 }
 
 fn default_auto_refresh_groups() -> Vec<String> {
-    vec!["gemini".to_owned()]
+    vec!["gemini".to_owned(), "3p".to_owned()]
+}
+
+/// Returns whether auto-refresh monitors the 5-hour rolling window for `group` in
+/// addition to its weekly window. `3p` (Claude/GPT) tracks only its weekly window so
+/// idle 5-hour rollovers do not spend weekly 3p quota on warmup pings.
+pub fn auto_refresh_tracks_five_hour(group: &str) -> bool {
+    group != "3p"
 }
 
 fn default_gemini_warmup_model() -> String {
@@ -814,11 +821,15 @@ impl AccountRecord {
             );
         }
 
+        let tracks_5h = auto_refresh_tracks_five_hour(group);
         let bucket_5h_id = format!("{group}-5h");
-        let bucket_5h = self
-            .quota_buckets
-            .iter()
-            .find(|b| b.bucket_id == bucket_5h_id);
+        let bucket_5h = tracks_5h
+            .then(|| {
+                self.quota_buckets
+                    .iter()
+                    .find(|b| b.bucket_id == bucket_5h_id)
+            })
+            .flatten();
 
         if bucket_5h.is_none() && bucket_weekly.is_none() {
             if !self.quota_buckets.is_empty() {
@@ -830,7 +841,9 @@ impl AccountRecord {
                 );
             }
             let tracked_until = [
-                self.five_hour_window_until.get(group).copied(),
+                tracks_5h
+                    .then(|| self.five_hour_window_until.get(group).copied())
+                    .flatten(),
                 self.weekly_window_until.get(group).copied(),
             ]
             .into_iter()
@@ -1555,22 +1568,23 @@ impl AccountStore {
     }
 
     /// Records that a real generation request succeeded on `(email, group)` at `now`,
-    /// marking idle 5h and weekly windows active without extending already-ticking windows.
+    /// marking idle tracked 5h and weekly windows active without extending already-ticking windows.
     pub fn note_five_hour_activity(&mut self, email: &str, group: &str, now: u64) -> bool {
         let Some(acc) = self.find_mut(email) else {
             return false;
         };
         let bucket_5h_id = format!("{group}-5h");
         let bucket_weekly_id = format!("{group}-weekly");
-        let changed_5h = note_rolling_window_activity(
-            &mut acc.five_hour_window_until,
-            &acc.quota_buckets,
-            group,
-            &bucket_5h_id,
-            FIVE_HOUR_WINDOW_SECS,
-            FIVE_HOUR_IDLE_TOLERANCE_SECS,
-            now,
-        );
+        let changed_5h = auto_refresh_tracks_five_hour(group)
+            && note_rolling_window_activity(
+                &mut acc.five_hour_window_until,
+                &acc.quota_buckets,
+                group,
+                &bucket_5h_id,
+                FIVE_HOUR_WINDOW_SECS,
+                FIVE_HOUR_IDLE_TOLERANCE_SECS,
+                now,
+            );
         let changed_weekly = note_rolling_window_activity(
             &mut acc.weekly_window_until,
             &acc.quota_buckets,
@@ -1583,7 +1597,7 @@ impl AccountStore {
         changed_5h || changed_weekly
     }
 
-    /// Marks `(email, group)` as having started fresh 5-hour and/or weekly windows at `now`
+    /// Marks `(email, group)` as having started fresh tracked 5-hour and/or weekly windows at `now`
     /// without overwriting any already-active window reset timestamp.
     pub fn mark_five_hour_window_started(&mut self, email: &str, group: &str, now: u64) {
         let Some(acc) = self.find_mut(email) else {
@@ -1591,11 +1605,12 @@ impl AccountStore {
         };
         let bucket_5h_id = format!("{group}-5h");
         let bucket_weekly_id = format!("{group}-weekly");
-        let has_5h = acc.quota_buckets.is_empty()
-            || acc
-                .quota_buckets
-                .iter()
-                .any(|b| b.bucket_id == bucket_5h_id);
+        let has_5h = auto_refresh_tracks_five_hour(group)
+            && (acc.quota_buckets.is_empty()
+                || acc
+                    .quota_buckets
+                    .iter()
+                    .any(|b| b.bucket_id == bucket_5h_id));
         if has_5h
             && acc
                 .five_hour_window_until
@@ -2157,16 +2172,20 @@ impl AccountStore {
                     });
                 }
             }
-            let bucket_5h_id = format!("{group}-5h");
-            sync_rolling_window_until(
-                &mut acc.five_hour_window_until,
-                &buckets,
-                group,
-                &bucket_5h_id,
-                FIVE_HOUR_WINDOW_SECS,
-                FIVE_HOUR_IDLE_TOLERANCE_SECS,
-                now,
-            );
+            if auto_refresh_tracks_five_hour(group) {
+                let bucket_5h_id = format!("{group}-5h");
+                sync_rolling_window_until(
+                    &mut acc.five_hour_window_until,
+                    &buckets,
+                    group,
+                    &bucket_5h_id,
+                    FIVE_HOUR_WINDOW_SECS,
+                    FIVE_HOUR_IDLE_TOLERANCE_SECS,
+                    now,
+                );
+            } else {
+                acc.five_hour_window_until.remove(group);
+            }
             let bucket_weekly_id = format!("{group}-weekly");
             sync_rolling_window_until(
                 &mut acc.weekly_window_until,
@@ -4987,6 +5006,110 @@ mod tests {
                 .as_ref()
                 .and_then(|c| c.cause),
             Some(CooldownCause::LocationUnavailable)
+        );
+    }
+
+    #[test]
+    fn auto_refresh_defaults_include_3p_and_3p_tracks_weekly_only() {
+        let defaults = AutoRefreshConfig::default();
+        assert_eq!(defaults.groups, vec!["gemini".to_owned(), "3p".to_owned()]);
+        assert!(auto_refresh_tracks_five_hour("gemini"));
+        assert!(!auto_refresh_tracks_five_hour("3p"));
+
+        let now = 200_000u64;
+        let mut store = AccountStore::new(
+            PathBuf::from("/tmp/unused.json"),
+            vec![
+                dummy_account("active-3p-weekly@example.com"),
+                dummy_account("idle-3p-weekly@example.com"),
+            ],
+        );
+        for email in ["active-3p-weekly@example.com", "idle-3p-weekly@example.com"] {
+            store.update_available_models(
+                email,
+                model_set(&["gemini-4-hydrogen-low", "claude-sonnet-5-5-low"]),
+            );
+        }
+
+        // Active 3p-weekly with idle 3p-5h (100%, no reset timestamp) must stay Active so
+        // idle 5-hour rollovers never spend Claude weekly quota on warmup pings.
+        store.update_quota_buckets(
+            "active-3p-weekly@example.com",
+            vec![
+                quota_bucket("3p-weekly", 0.92, Some(now + 550_000), now),
+                quota_bucket("3p-5h", 1.0, None, now),
+            ],
+            now,
+        );
+        assert_eq!(
+            store.accounts()[0].five_hour_window_state("3p", DEFAULT_3P_WARMUP_MODEL, now),
+            FiveHourWindowState::Active {
+                reset_at_unix: now + 550_000
+            }
+        );
+
+        // Idle 3p-weekly (100%, no reset timestamp) must trigger NeedsRefresh even while
+        // the account's gemini group is cooled down.
+        store.update_quota_buckets(
+            "idle-3p-weekly@example.com",
+            vec![
+                quota_bucket("gemini-weekly", 0.0, Some(now + 10_000), now),
+                quota_bucket("3p-weekly", 1.0, None, now),
+                quota_bucket("3p-5h", 1.0, None, now),
+            ],
+            now,
+        );
+        assert_eq!(
+            store.accounts()[1].five_hour_window_state("3p", DEFAULT_3P_WARMUP_MODEL, now),
+            FiveHourWindowState::NeedsRefresh {
+                needs_quota_precheck: false
+            }
+        );
+
+        // Starting 3p records only weekly_window_until, never five_hour_window_until, and
+        // stays Active across an immediate rounded /usage snapshot until the 7-day cycle ends.
+        store.mark_five_hour_window_started("idle-3p-weekly@example.com", "3p", now);
+        assert!(
+            !store.accounts()[1]
+                .five_hour_window_until
+                .contains_key("3p")
+        );
+        assert_eq!(
+            store.accounts()[1].weekly_window_until.get("3p"),
+            Some(&(now + WEEKLY_WINDOW_SECS))
+        );
+        store.update_quota_buckets(
+            "idle-3p-weekly@example.com",
+            vec![
+                quota_bucket(
+                    "3p-weekly",
+                    1.0,
+                    Some(now + 2 + WEEKLY_WINDOW_SECS),
+                    now + 2,
+                ),
+                quota_bucket("3p-5h", 1.0, None, now + 2),
+            ],
+            now + 2,
+        );
+        assert_eq!(
+            store.accounts()[1].five_hour_window_state(
+                "3p",
+                DEFAULT_3P_WARMUP_MODEL,
+                now + FIVE_HOUR_WINDOW_SECS + 100
+            ),
+            FiveHourWindowState::Active {
+                reset_at_unix: now + WEEKLY_WINDOW_SECS
+            }
+        );
+        assert_eq!(
+            store.accounts()[1].five_hour_window_state(
+                "3p",
+                DEFAULT_3P_WARMUP_MODEL,
+                now + WEEKLY_WINDOW_SECS + 1
+            ),
+            FiveHourWindowState::NeedsRefresh {
+                needs_quota_precheck: true
+            }
         );
     }
 }
